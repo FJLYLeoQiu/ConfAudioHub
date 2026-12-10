@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ConfAudioHub</AssemblyName>
+    <RootNamespace>ConfAudioHub</RootNamespace>
+    <Version>0.2.0</Version>
+    <Description>Windows Desktop Application Panel for Multi-Bluetooth &amp; Line-In Virtual Sound Card Mixing with Dugan Auto-Mix and N-1 Intercom</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NAudio" Version="2.2.1" />
+  </ItemGroup>
+
+</Project>

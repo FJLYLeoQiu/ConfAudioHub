@@ -1,0 +1,228 @@
+<Window x:Class="ConfAudioHub.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="ConfAudioHub — 多路蓝牙与虚拟声卡会议混音面板"
+        Height="780" Width="1120" MinHeight="640" MinWidth="920"
+        Background="{StaticResource BgBrush}"
+        WindowStartupLocation="CenterScreen"
+        Closing="Window_Closing">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- 1. 顶部工具栏 -->
+        <Border Grid.Row="0" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrushDark}"
+                BorderThickness="1" CornerRadius="10" Padding="16,12" Margin="0,0,0,12">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="ConfAudioHub" FontSize="19" FontWeight="Bold" VerticalAlignment="Center" />
+                    <Border x:Name="StatusBadge" Background="#232C3D" CornerRadius="12" Padding="10,3" Margin="12,0,0,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="StatusBadgeText" Text="已停止" FontSize="12" Foreground="{StaticResource MutedBrush}" FontWeight="SemiBold" />
+                    </Border>
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button Content="刷新音频设备" Click="RefreshDevices_Click" Margin="0,0,8,0" />
+                    <Button Content="保存配置" Click="SaveConfig_Click" Margin="0,0,8,0" />
+                    <Button x:Name="ToggleEngineBtn" Content="启动混音引擎" Click="ToggleEngine_Click"
+                            Background="{StaticResource AccentBrush}" BorderBrush="{StaticResource AccentBrush}" Foreground="White" Padding="16,6" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- 2. 虚拟声卡桥接设置区 -->
+        <Border Grid.Row="1" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrushDark}"
+                BorderThickness="1" CornerRadius="10" Padding="16,12" Margin="0,0,0,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="虚拟声卡桥接设置（对接腾讯会议 / Zoom / Teams）" FontSize="14" FontWeight="SemiBold" Foreground="#CBD5E1" />
+                    <CheckBox Grid.Column="1" x:Name="DuganCheckBox" Content="启用 Dugan 自动混音（抑制同房间多麦串音）"
+                              IsChecked="True" Checked="DuganCheckBox_Changed" Unchecked="DuganCheckBox_Changed" />
+                </Grid>
+
+                <Grid Grid.Row="1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- 虚拟麦克风写入端 -->
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="虚拟麦克风写入端（如 CABLE Input → 会议选 CABLE Output）" FontSize="11.5" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,5" />
+                        <ComboBox x:Name="VirtualMicCombo" DisplayMemberPath="Name" SelectedValuePath="Id" SelectionChanged="BridgeCombo_SelectionChanged" />
+                        <ProgressBar x:Name="ConfOutMeter" Height="7" Margin="0,7,0,0" Minimum="0" Maximum="100"
+                                     Background="#0B0F17" Foreground="{StaticResource GreenBrush}" BorderThickness="0" />
+                    </StackPanel>
+
+                    <!-- 虚拟扬声器采集端 -->
+                    <StackPanel Grid.Column="2">
+                        <TextBlock Text="虚拟扬声器采集端（如 CABLE-B Output ← 会议选 CABLE-B Input）" FontSize="11.5" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,5" />
+                        <ComboBox x:Name="VirtualSpkCombo" DisplayMemberPath="Name" SelectedValuePath="Id" SelectionChanged="BridgeCombo_SelectionChanged" />
+                        <ProgressBar x:Name="RemoteInMeter" Height="7" Margin="0,7,0,0" Minimum="0" Maximum="100"
+                                     Background="#0B0F17" Foreground="{StaticResource AccentBrush}" BorderThickness="0" />
+                    </StackPanel>
+
+                    <!-- 可选：会议室公共音箱 -->
+                    <StackPanel Grid.Column="4">
+                        <TextBlock Text="可选：会议室公共音箱（仅播放远端声音，防啸叫）" FontSize="11.5" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,5" />
+                        <ComboBox x:Name="RoomSpkCombo" DisplayMemberPath="Name" SelectedValuePath="Id" SelectionChanged="BridgeCombo_SelectionChanged" />
+                    </StackPanel>
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- 3. 核心：多路音频输入勾选与路由面板 -->
+        <Border Grid.Row="2" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource BorderBrushDark}"
+                BorderThickness="1" CornerRadius="10" Padding="16,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="选择接入虚拟声卡的音频输入通道" FontSize="14" FontWeight="SemiBold" Foreground="#CBD5E1" />
+                        <TextBlock Text="（直接勾选需要汇总的蓝牙耳机 / USB 蓝牙 Dongle / Line-In）" FontSize="12" Foreground="{StaticResource MutedBrush}" Margin="6,1,0,0" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal">
+                        <Button Content="全选物理设备" Click="SelectAllPhysical_Click" Padding="10,4" FontSize="12" Margin="0,0,8,0" />
+                        <Button Content="全部取消" Click="UnselectAll_Click" Padding="10,4" FontSize="12" />
+                    </StackPanel>
+                </Grid>
+
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                    <ItemsControl x:Name="ChannelsItemsControl">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushDark}"
+                                        BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,10">
+                                    <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+
+                                        <!-- 行1：勾选接入 + VAD绿灯 + 设备名 + 备注名 + 静音 -->
+                                        <Grid Grid.Row="0" Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="180" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsSelectedForVirtualMic, Mode=TwoWay}"
+                                                      Content="接入虚拟声卡" FontWeight="Bold" Foreground="#60A5FA" Margin="0,0,12,0" />
+
+                                            <Ellipse Grid.Column="1" Width="10" Height="10" Fill="{Binding VadBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+
+                                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding DeviceName}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                            </StackPanel>
+
+                                            <TextBox Grid.Column="3" Text="{Binding Label, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                     Background="#111620" Foreground="{StaticResource TextBrush}" BorderBrush="{StaticResource BorderBrushDark}"
+                                                     Padding="6,3" Margin="8,0,10,0" ToolTip="自定义参会人备注名称" />
+
+                                            <CheckBox Grid.Column="4" IsChecked="{Binding Muted, Mode=TwoWay}" Content="静音" Foreground="#FCA5A5" />
+                                        </Grid>
+
+                                        <!-- 行2：实时电平条 + 路由开关 + 配对耳机听筒 -->
+                                        <Grid Grid.Row="1" Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="240" />
+                                                <ColumnDefinition Width="16" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="16" />
+                                                <ColumnDefinition Width="260" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                <ProgressBar Height="8" Minimum="0" Maximum="100" Value="{Binding InputLevelPct}"
+                                                             Background="#0B0F17" Foreground="{StaticResource GreenBrush}" BorderThickness="0" />
+                                                <Grid Margin="0,4,0,0">
+                                                    <TextBlock Text="{Binding DuganGainText}" FontSize="11" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Left" />
+                                                    <TextBlock Text="{Binding DriftText}" FontSize="11" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Right" />
+                                                </Grid>
+                                            </StackPanel>
+
+                                            <WrapPanel Grid.Column="2" VerticalAlignment="Center">
+                                                <CheckBox IsChecked="{Binding SendToConference, Mode=TwoWay}" Content="上麦到会议" Margin="0,0,14,4" FontSize="12" />
+                                                <CheckBox IsChecked="{Binding SendToLocalIntercom, Mode=TwoWay}" Content="发给本地对讲" Margin="0,0,14,4" FontSize="12" />
+                                                <CheckBox IsChecked="{Binding ReceiveConferenceAudio, Mode=TwoWay}" Content="听远端会议" Margin="0,0,14,4" FontSize="12" />
+                                                <CheckBox IsChecked="{Binding ReceiveLocalIntercom, Mode=TwoWay}" Content="听本地队友(N-1)" Margin="0,0,0,4" FontSize="12" />
+                                            </WrapPanel>
+
+                                            <StackPanel Grid.Column="4">
+                                                <TextBlock Text="配对耳机听筒（自动排除本人防回声）" FontSize="11" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,3" />
+                                                <ComboBox ItemsSource="{Binding DataContext.RenderDeviceOptions, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                          DisplayMemberPath="Name" SelectedValuePath="Id"
+                                                          SelectedValue="{Binding PairedRenderDeviceId, Mode=TwoWay}" />
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <!-- 行3：输入增益与噪声门限滑块 -->
+                                        <Grid Grid.Row="2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="52" />
+                                                <ColumnDefinition Width="20" />
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="52" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <TextBlock Grid.Column="0" Text="输入增益" FontSize="12" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                            <Slider Grid.Column="1" Minimum="-18" Maximum="18" TickFrequency="1" IsSnapToTickEnabled="True"
+                                                    Value="{Binding InputGainDb, Mode=TwoWay}" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="2" Text="{Binding InputGainText}" FontSize="12" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                                            <TextBlock Grid.Column="4" Text="噪声门限" FontSize="12" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                            <Slider Grid.Column="5" Minimum="-65" Maximum="-20" TickFrequency="1" IsSnapToTickEnabled="True"
+                                                    Value="{Binding NoiseGateThresholdDb, Mode=TwoWay}" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="6" Text="{Binding NoiseGateText}" FontSize="12" Foreground="{StaticResource MutedBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <!-- 4. 底部状态栏 -->
+        <Grid Grid.Row="3" Margin="2,10,2,0">
+            <TextBlock x:Name="FooterStatusText" FontSize="12" Foreground="{StaticResource MutedBrush}"
+                       Text="就绪：勾选需要接入虚拟声卡的麦克风设备后点击「启动混音引擎」，再在会议软件中选择对应的虚拟麦克风即可。" />
+        </Grid>
+    </Grid>
+</Window>

@@ -3,6 +3,7 @@ name: Build Windows App
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
@@ -48,10 +49,30 @@ jobs:
           -p:IncludeNativeLibrariesForSelfExtract=true
           -o publish/win-x64-sc
 
+      - name: Package Release Assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "publish/win-x64-sc/ConfAudioHub.exe" "release-assets/ConfAudioHub-win-x64-standalone.exe"
+          Compress-Archive -Path "publish/win-x64-sc/*" -DestinationPath "release-assets/ConfAudioHub-win-x64-standalone.zip" -Force
+          Compress-Archive -Path "publish/win-x64-fd/*" -DestinationPath "release-assets/ConfAudioHub-win-x64-framework-dependent.zip" -Force
+
       - name: Upload Windows App Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ConfAudioHub-win-x64
-          path: |
-            publish/win-x64-fd/
-            publish/win-x64-sc/
+          path: release-assets/
+
+      - name: Publish GitHub Release (for direct & mirror downloads)
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.0" }
+          $exists = gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag release-assets/* --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag release-assets/* --title "ConfAudioHub $tag" --notes "Windows x64 build ($env:GITHUB_SHA)" --repo $env:GITHUB_REPOSITORY
+          }

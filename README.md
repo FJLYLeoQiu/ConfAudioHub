@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/FJLYLeoQiu/ConfAudioHub?color=22c55e&label=Download)](https://github.com/FJLYLeoQiu/ConfAudioHub/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9)](#快速开始-windows-11--10)
 [![Stack](https://img.shields.io/badge/.NET%208-WPF%20%2B%20NAudio%20WASAPI-6366f1)](#核心能力-v056)
-
+![ConfAudioHub Architecture Overview](docs/images/微信图片_2026-12-11_113452_980.png)
 ![ConfAudioHub Architecture Overview](docs/images/architecture.svg)
 
 原生 Windows 10/11 桌面应用（C# .NET 8 WPF + NAudio WASAPI），专为 **多台 Jabra Speak 750 全向麦 + 多副入耳式蓝牙耳机 + 3.5mm 现场调音台音响** 的混合会场打造，将多路物理音频统一汇总为虚拟声卡接入腾讯会议 / Zoom / Teams。

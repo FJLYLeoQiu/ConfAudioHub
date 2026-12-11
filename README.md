@@ -1,8 +1,8 @@
-# ConfAudioHub — Windows 多路蓝牙、Jabra 全向麦与虚拟声卡会议调音台 (v0.5.5)
+# ConfAudioHub — Windows 多路蓝牙、Jabra 全向麦与虚拟声卡会议调音台 (v0.5.6)
 
 原生 Windows 10/11 桌面应用（C# .NET 8 WPF + NAudio WASAPI），专为 **多台 Jabra Speak 750 全向麦 + 多副入耳式蓝牙耳机 + 现场调音台音响** 的混合会场打造。
 
-## 核心能力 (v0.5.5)
+## 核心能力 (v0.5.6)
 
 - **开机 10 秒环境自检**：自动检测 `VB-Cable` / `CABLE-B` 虚拟声卡驱动与 Windows 默认设备冲突，开会前一眼排雷。
 - **4 台 Jabra Speak 750 + 蓝牙接收器识别**：自动读取 USB 物理插槽 (`DEVPKEY_Device_LocationInfo`) 与 `ContainerId` 精准配对每枚 Jabra Link 370 / UAC 蓝牙收发器的麦克风与听筒。
@@ -33,5 +33,5 @@ dotnet publish src/ConfAudioHub/ConfAudioHub.csproj -c Release -r win-x64 --self
 
 ## 文档索引
 - [docs/FIELD_TEST_MANUAL.md](docs/FIELD_TEST_MANUAL.md) — **真机联调与现场避坑测试手册（必看）**
-- [CHANGELOG.md](CHANGELOG.md) — 版本迭代记录（v0.1 ~ v0.5.5）
+- [CHANGELOG.md](CHANGELOG.md) — 版本迭代记录（v0.1 ~ v0.5.6）
 - [docs/SYSVAD_MIGRATION.md](docs/SYSVAD_MIGRATION.md) — 阶段三自研 SysVAD 虚拟声卡驱动迁移指南

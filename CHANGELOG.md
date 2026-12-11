@@ -1,5 +1,12 @@
 # Changelog — ConfAudioHub 完整版本修订清单
 
+## [v0.5.6] - 2026-12-10
+- **真机首测热修复与暗黑提示框补全**：
+  - 修复 `SoftwareAecCheckBox_Changed` / `RemoteDuckingCheckBox_Changed` 在 `InitializeComponent()` 期间触发空引用导致启动静默闪退的问题。
+  - 为 `App.xaml.cs` 增加全局未捕获异常弹窗与同目录 `crash.log` 落盘，彻底杜绝静默闪退。
+  - 在 `App.xaml` 补充深色圆角 `ToolTip` 样式（含自动换行），修复悬停提示框白字白底不可见的问题。
+  - 补全 5 个 `.cs` 文件的显式 `using System.IO;` 引用，确保 Windows 托管编译一次通过。
+
 ## [v0.5.5] - 2026-12-10
 - **前端界面信息层级精简与高 DPI 防挤压优化**：
   - 顶栏右侧由 6 按钮精简为 5 按钮，将「环境自检」移入底部状态栏作为可点击胶囊，避免 125%/150% 缩放笔记本挤压中间绿色虚拟麦指引。

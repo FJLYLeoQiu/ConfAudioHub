@@ -14,12 +14,6 @@ public sealed class DuganAutoMixer
     private const float AttackCoeff = 0.35f;
     private const float ReleaseCoeff = 0.06f;
 
-    public void Reset()
-    {
-        _smoothedEnergy.Clear();
-        _smoothedGain.Clear();
-    }
-
     public IReadOnlyDictionary<string, float> ComputeGains(
         IReadOnlyList<(string ChannelId, float[] Frame, bool Enabled)> activeChannels,
         bool autoMixEnabled)

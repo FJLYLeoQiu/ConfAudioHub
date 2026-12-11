@@ -1,8 +1,8 @@
 namespace ConfAudioHub.Dsp;
 
 /// <summary>
-/// Thread-safe mono float32 ring buffer with lightweight PI-controlled fractional resampling (ASRC)
-/// to absorb clock drift across multiple Bluetooth headsets, USB dongles, and Line-In devices.
+/// Thread-safe mono float32 ring buffer with PI-controlled fractional resampling (ASRC)
+/// and real-time health counters (underruns, overflows, estimated latency, and jitter detection).
 /// </summary>
 public sealed class DriftCompensatingRingBuffer
 {
@@ -19,13 +19,20 @@ public sealed class DriftCompensatingRingBuffer
     private double _integralError;
     private readonly int _targetFillSamples;
     private readonly int _capacity;
+    private readonly int _sampleRate;
+
+    private long _underrunCount;
+    private long _overflowCount;
+    private DateTime _lastJitterUtc = DateTime.MinValue;
 
     public double CurrentResampleRatio { get; private set; } = 1.0;
     public double FillRatio => (double)_count / _capacity;
+    public double EstimatedLatencyMs => (_count * 1000.0) / _sampleRate;
+    public long UnderrunCount => Interlocked.Read(ref _underrunCount);
+    public long OverflowCount => Interlocked.Read(ref _overflowCount);
+    public bool HasRecentJitter => (DateTime.UtcNow - _lastJitterUtc).TotalSeconds < 5.0;
 
-    /// <param name="capacityPow2">Must be a power of 2 (e.g. 16384 for ~340ms @ 48kHz).</param>
-    /// <param name="targetFillSamples">Desired steady-state buffer depth (e.g. 1920 for 40ms @ 48kHz).</param>
-    public DriftCompensatingRingBuffer(int capacityPow2 = 16384, int targetFillSamples = 1920)
+    public DriftCompensatingRingBuffer(int capacityPow2 = 16384, int targetFillSamples = 1920, int sampleRate = 48000)
     {
         if ((capacityPow2 & (capacityPow2 - 1)) != 0)
             throw new ArgumentException("Capacity must be a power of 2.", nameof(capacityPow2));
@@ -34,6 +41,7 @@ public sealed class DriftCompensatingRingBuffer
         _mask = capacityPow2 - 1;
         _buffer = new float[capacityPow2];
         _targetFillSamples = Math.Clamp(targetFillSamples, 480, capacityPow2 / 2);
+        _sampleRate = sampleRate;
     }
 
     public void Clear()
@@ -54,26 +62,29 @@ public sealed class DriftCompensatingRingBuffer
     {
         lock (_sync)
         {
+            bool overflowed = false;
             for (int i = 0; i < samples.Length; i++)
             {
                 if (_count >= _capacity - 1)
                 {
-                    // Drop oldest sample on severe overflow to keep latency bounded
                     _readPos = (_readPos + 1) & _mask;
                     _count--;
+                    overflowed = true;
                 }
 
                 _buffer[_writePos] = samples[i];
                 _writePos = (_writePos + 1) & _mask;
                 _count++;
             }
+
+            if (overflowed)
+            {
+                Interlocked.Increment(ref _overflowCount);
+                _lastJitterUtc = DateTime.UtcNow;
+            }
         }
     }
 
-    /// <summary>
-    /// Reads exactly <paramref name="dest"/>.Length samples at the master clock rate,
-    /// gently adjusting fractional read step (+/- 0.8%) to keep buffer depth locked to target.
-    /// </summary>
     public void ReadResampled(Span<float> dest)
     {
         lock (_sync)
@@ -81,21 +92,27 @@ public sealed class DriftCompensatingRingBuffer
             if (_count < 8)
             {
                 dest.Clear();
+                if (_writePos != 0 || _readPos != 0)
+                {
+                    Interlocked.Increment(ref _underrunCount);
+                    _lastJitterUtc = DateTime.UtcNow;
+                }
                 return;
             }
 
-            // PI controller on buffer fill error (in samples)
             double error = _count - _targetFillSamples;
             _integralError = Math.Clamp(_integralError + error * 1e-6, -0.004, 0.004);
             double ratio = 1.0 + Math.Clamp(error * 1.5e-5 + _integralError, -0.008, 0.008);
             CurrentResampleRatio = ratio;
 
+            bool underran = false;
             for (int i = 0; i < dest.Length; i++)
             {
                 if (_count < 2)
                 {
                     dest[i] = _lastSample * 0.95f;
                     _lastSample = dest[i];
+                    underran = true;
                     continue;
                 }
 
@@ -115,6 +132,12 @@ public sealed class DriftCompensatingRingBuffer
                     _readPos = (_readPos + actualAdvance) & _mask;
                     _count -= actualAdvance;
                 }
+            }
+
+            if (underran)
+            {
+                Interlocked.Increment(ref _underrunCount);
+                _lastJitterUtc = DateTime.UtcNow;
             }
         }
     }

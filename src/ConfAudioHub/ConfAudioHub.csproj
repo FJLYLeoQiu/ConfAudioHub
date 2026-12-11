@@ -4,13 +4,20 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ConfAudioHub</AssemblyName>
     <RootNamespace>ConfAudioHub</RootNamespace>
-    <Version>0.2.0</Version>
-    <Description>Windows Desktop Application Panel for Multi-Bluetooth &amp; Line-In Virtual Sound Card Mixing with Dugan Auto-Mix and N-1 Intercom</Description>
+    <Version>0.5.5</Version>
+    <Description>ConfAudioHub v0.5.0 — Startup Health Check, Pure-Managed NLMS AEC, Crash-Safe Multitrack WAV + VAD Timeline, Active Speaker Spotlight, Group Mute, LAN Mobile Remote, and Auto Room Acoustic Calibration</Description>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Prevent CS0104 ambiguity between WPF and WinForms global usings -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="NAudio" Version="2.2.1" />

@@ -792,7 +792,7 @@ public partial class MainWindow : Window
 
     private void RemoteDuckingCheckBox_Changed(object sender, RoutedEventArgs e)
     {
-        if (_suppressReload) return;
+        if (_suppressReload || RemoteDuckingStatusText is null) return;
         bool on = RemoteDuckingCheckBox.IsChecked == true;
         _engine.SetRemoteDuckingLive(on, _savedConfig.RemoteDuckingAttenuationDb);
         RemoteDuckingStatusText.Text = on ? "闪避状态：待命中（远端发声时自动压低全向麦）" : "闪避状态：未开启（接现场音响时建议开启）";
@@ -865,7 +865,7 @@ public partial class MainWindow : Window
 
     private void SoftwareAecCheckBox_Changed(object sender, RoutedEventArgs e)
     {
-        if (_suppressReload) return;
+        if (_suppressReload || RemoteDuckingCheckBox is null || FooterStatusText is null) return;
         _engine.SetRemoteDuckingLive(
             RemoteDuckingCheckBox.IsChecked == true,
             _savedConfig.RemoteDuckingAttenuationDb,

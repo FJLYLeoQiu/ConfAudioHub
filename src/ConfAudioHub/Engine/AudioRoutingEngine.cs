@@ -1,20 +1,23 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using ConfAudioHub.Dsp;
 using ConfAudioHub.Models;
+using ConfAudioHub.Services;
 using NAudio.CoreAudioApi;
+using NAudio.CoreAudioApi.Interfaces;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
 namespace ConfAudioHub.Engine;
 
 /// <summary>
-/// Core real-time WASAPI audio routing &amp; mixing engine:
-/// - Captures multiple Bluetooth headsets / USB dongles / Line-In endpoints concurrently
-/// - Captures remote conference audio from the virtual speaker bridge
-/// - Runs a 10ms master-clock mixing loop (48kHz float32)
-/// - Feeds Dugan Auto-Mixed audio to the Virtual Mic bridge
-/// - Feeds N-1 Mix-Minus (remote + other local teammates, excluding self) to each headset's Render endpoint
+/// Full-featured real-time WASAPI audio routing engine (v0.4):
+/// - Hot-plug IMMNotificationClient watcher + independent single-channel auto-reconnect
+/// - Lightweight pre-check mic preview mode (LED metering before starting meeting)
+/// - Headset pairing chime generator ("响一声" test tone)
+/// - 10ms master-clock 48kHz float32 mixing, Dugan Auto-Mix, Adaptive/RNNoise Denoiser, N-1 Intercom
+/// - Simultaneous isolated per-speaker WAV multitrack recording
 /// </summary>
 public sealed class AudioRoutingEngine : IDisposable
 {
@@ -23,24 +26,66 @@ public sealed class AudioRoutingEngine : IDisposable
 
     private readonly object _lifecycleLock = new();
     private readonly DuganAutoMixer _autoMixer = new();
+    private readonly MultitrackRecorder _recorder = new();
     private readonly ConcurrentDictionary<string, ChannelRuntime> _channels = new();
+    private readonly ConcurrentDictionary<string, PreviewCaptureRuntime> _previewCaptures = new();
+
+    private readonly MMDeviceEnumerator _watcherEnumerator;
+    private readonly DeviceNotificationWatcher _deviceWatcher;
+    private readonly Timer _reconnectTimer;
 
     private EngineConfig _config = new();
     private volatile bool _isRunning;
+    private volatile bool _isPreviewing;
     private CancellationTokenSource? _cts;
     private Thread? _mixThread;
 
-    // Virtual Microphone output (feeds meeting software's Mic via virtual cable)
     private OutputEndpointRuntime? _virtualMicOut;
-    // Virtual Speaker input (receives meeting software's Speaker audio via virtual cable)
     private InputCaptureRuntime? _virtualSpeakerIn;
-    // Optional Room Speaker output
     private OutputEndpointRuntime? _roomSpeakerOut;
 
     private float _conferenceOutLevelDb = -90.0f;
     private float _remoteInLevelDb = -90.0f;
+    private float _roomSpeakerOutLevelDb = -90.0f;
+    private float _remoteDuckingGainLin = 1.0f;
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint esFlags);
+    private const uint EsContinuous = 0x80000000;
+    private const uint EsSystemRequired = 0x00000001;
+
+    public event Action? DevicesChanged;
 
     public bool IsRunning => _isRunning;
+    public bool IsPreviewing => _isPreviewing;
+    public bool IsRecording => _recorder.IsRecording;
+    public string? LastRecordingDirectory => _recorder.LastSessionDirectory;
+
+    public AudioRoutingEngine()
+    {
+        _watcherEnumerator = new MMDeviceEnumerator();
+        _deviceWatcher = new DeviceNotificationWatcher(OnSystemAudioDeviceEvent);
+        try
+        {
+            _watcherEnumerator.RegisterEndpointNotificationCallback(_deviceWatcher);
+        }
+        catch { }
+
+        _reconnectTimer = new Timer(_ => TryAutoReconnectDisconnectedChannels(), null, 1500, 1500);
+    }
+
+    private void OnSystemAudioDeviceEvent(string deviceId)
+    {
+        // Mark matching channel(s) as needing check/reconnect without disrupting other participants
+        foreach (var ch in _channels.Values)
+        {
+            if (ch.Config.CaptureDeviceId == deviceId || ch.Config.PairedRenderDeviceId == deviceId)
+            {
+                ch.MarkNeedsReconnectCheck();
+            }
+        }
+        DevicesChanged?.Invoke();
+    }
 
     public EngineConfig GetConfig()
     {
@@ -64,9 +109,6 @@ public sealed class AudioRoutingEngine : IDisposable
         }
     }
 
-    /// <summary>
-    /// Hot-updates channel parameters (mute, gain, routing flags) without restarting audio streams.
-    /// </summary>
     public bool PatchChannel(string channelId, Action<InputChannelConfig> mutator)
     {
         lock (_lifecycleLock)
@@ -74,7 +116,29 @@ public sealed class AudioRoutingEngine : IDisposable
             var cfg = _config.Channels.FirstOrDefault(c => c.ChannelId == channelId);
             if (cfg is null) return false;
             mutator(cfg);
+            if (_channels.TryGetValue(channelId, out var rt))
+                rt.Aec.DelayMs = cfg.AcousticDelayMs;
             return true;
+        }
+    }
+
+    public void SetRoomSpeakerLive(bool enabled, float gainDb)
+    {
+        lock (_lifecycleLock)
+        {
+            _config.RoomSpeakerEnabled = enabled;
+            _config.RoomSpeakerGainDb = gainDb;
+        }
+    }
+
+    public void SetRemoteDuckingLive(bool enabled, float attenuationDb = -12.0f, bool? softwareAec = null)
+    {
+        lock (_lifecycleLock)
+        {
+            _config.EnableRemoteDucking = enabled;
+            _config.RemoteDuckingAttenuationDb = attenuationDb;
+            if (softwareAec.HasValue)
+                _config.EnableSoftwareAec = softwareAec.Value;
         }
     }
 
@@ -86,16 +150,22 @@ public sealed class AudioRoutingEngine : IDisposable
         string? defaultCaptureId = TryGetDefaultId(enumerator, DataFlow.Capture);
         string? defaultRenderId = TryGetDefaultId(enumerator, DataFlow.Render);
 
-        foreach (var dev in enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
+        var rawCaptures = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).ToList();
+        var rawRenders = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).ToList();
+
+        var dupCaptureNames = rawCaptures.GroupBy(d => d.FriendlyName).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
+        var dupRenderNames = rawRenders.GroupBy(d => d.FriendlyName).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
+
+        foreach (var dev in rawCaptures)
         {
-            using (dev)
-                list.Add(new AudioDeviceDto(dev.ID, dev.FriendlyName, "Capture", dev.ID == defaultCaptureId));
+            var (slot, containerId) = TryReadHardwareIdentity(dev, dupCaptureNames.Contains(dev.FriendlyName));
+            list.Add(new AudioDeviceDto(dev.ID, dev.FriendlyName, "Capture", dev.ID == defaultCaptureId, slot, containerId));
         }
 
-        foreach (var dev in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+        foreach (var dev in rawRenders)
         {
-            using (dev)
-                list.Add(new AudioDeviceDto(dev.ID, dev.FriendlyName, "Render", dev.ID == defaultRenderId));
+            var (slot, containerId) = TryReadHardwareIdentity(dev, dupRenderNames.Contains(dev.FriendlyName));
+            list.Add(new AudioDeviceDto(dev.ID, dev.FriendlyName, "Render", dev.ID == defaultRenderId, slot, containerId));
         }
 
         return list;
@@ -114,41 +184,150 @@ public sealed class AudioRoutingEngine : IDisposable
         }
     }
 
-    public IReadOnlyList<string> Start()
+    private static readonly PropertyKey PkeyLocationInfo = new(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 15);
+    private static readonly PropertyKey PkeyContainerId = new(new Guid("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c"), 2);
+
+    private static (string? HardwareSlot, string? ContainerId) TryReadHardwareIdentity(MMDevice dev, bool forceSuffixIfMissing)
     {
-        var warnings = new List<string>();
+        string? slot = null;
+        string? containerId = null;
+
+        try
+        {
+            var props = dev.Properties;
+            if (props.Contains(PkeyLocationInfo))
+            {
+                var val = props[PkeyLocationInfo].Value?.ToString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(val))
+                    slot = val; // e.g. "Port_#0002.Hub_#0004"
+            }
+            if (props.Contains(PkeyContainerId))
+            {
+                containerId = props[PkeyContainerId].Value?.ToString()?.Trim();
+            }
+        }
+        catch { }
+
+        if (string.IsNullOrWhiteSpace(slot) && forceSuffixIfMissing && !string.IsNullOrWhiteSpace(dev.ID))
+        {
+            string clean = dev.ID.Replace("{", "").Replace("}", "");
+            slot = clean.Length >= 4 ? $"#{clean[^4..].ToUpperInvariant()}" : $"#{clean}";
+        }
+
+        return (slot, containerId);
+    }
+
+    /// <summary>
+    /// Lightweight pre-check mic metering mode: opens capture streams only (no virtual mic output)
+    /// so users can speak into any Bluetooth headset before starting the meeting and identify it immediately.
+    /// </summary>
+    public void StartPreviewMeters(IEnumerable<(string ChannelId, string CaptureDeviceId, string Label)> candidates)
+    {
         lock (_lifecycleLock)
         {
-            if (_isRunning) return warnings;
+            if (_isRunning) return;
+            StopPreviewMetersInternal();
 
-            _autoMixer.Reset();
+            using var enumerator = new MMDeviceEnumerator();
+            foreach (var (chId, devId, label) in candidates)
+            {
+                if (string.IsNullOrWhiteSpace(devId)) continue;
+                var preview = PreviewCaptureRuntime.TryOpen(enumerator, chId, devId, label);
+                if (preview is not null)
+                    _previewCaptures[chId] = preview;
+            }
+            _isPreviewing = true;
+        }
+    }
+
+    public void StopPreviewMeters()
+    {
+        lock (_lifecycleLock)
+            StopPreviewMetersInternal();
+    }
+
+    private void StopPreviewMetersInternal()
+    {
+        _isPreviewing = false;
+        foreach (var p in _previewCaptures.Values)
+            p.Dispose();
+        _previewCaptures.Clear();
+    }
+
+    /// <summary>
+    /// Plays a brief pleasant 2-tone chime into the target Render device so the user can confirm
+    /// which physical Bluetooth headset corresponds to that dropdown item.
+    /// </summary>
+    public Task PlayTestChimeAsync(string renderDeviceId)
+    {
+        if (string.IsNullOrWhiteSpace(renderDeviceId))
+            return Task.CompletedTask;
+
+        return Task.Run(() =>
+        {
+            try
+            {
+                using var enumerator = new MMDeviceEnumerator();
+                using var dev = enumerator.GetDevice(renderDeviceId);
+                var format = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+
+                int totalSamples = 48000 * 380 / 1000; // 380ms
+                byte[] pcm = new byte[totalSamples * 2 * sizeof(float)];
+                int offset = 0;
+
+                for (int i = 0; i < totalSamples; i++)
+                {
+                    double t = i / 48000.0;
+                    double freq = t < 0.16 ? 880.0 : 1174.66; // A5 -> D6 chime
+                    double localT = t < 0.16 ? t : t - 0.16;
+                    double env = Math.Exp(-localT * 14.0) * Math.Min(1.0, localT * 120.0);
+                    float sample = (float)(Math.Sin(2.0 * Math.PI * freq * t) * env * 0.28);
+
+                    BitConverter.TryWriteBytes(pcm.AsSpan(offset, 4), sample);
+                    offset += 4;
+                    BitConverter.TryWriteBytes(pcm.AsSpan(offset, 4), sample);
+                    offset += 4;
+                }
+
+                var provider = new RawSourceWaveStream(new MemoryStream(pcm), format);
+                using var output = new WasapiOut(dev, AudioClientShareMode.Shared, true, 40);
+                output.Init(provider);
+                output.Play();
+                Thread.Sleep(460);
+                output.Stop();
+            }
+            catch { }
+        });
+    }
+
+    public string StartRecording()
+    {
+        var activeTracks = _channels.Values
+            .Select(c => (c.Config.ChannelId, c.Config.Label))
+            .ToList();
+        return _recorder.Start(activeTracks);
+    }
+
+    public string? StopRecording() => _recorder.Stop();
+
+    public void Start()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_isRunning) return;
+            StopPreviewMetersInternal();
+
             using var enumerator = new MMDeviceEnumerator();
 
-            // 1. Open Virtual Mic bridge (Render endpoint that feeds virtual cable -> Meeting Mic)
             if (!string.IsNullOrWhiteSpace(_config.VirtualMicRenderDeviceId))
-            {
                 _virtualMicOut = OutputEndpointRuntime.TryOpen(enumerator, _config.VirtualMicRenderDeviceId);
-                if (_virtualMicOut is null)
-                    warnings.Add("虚拟麦克风写入端打开失败，请检查设备是否被独占或已断开。");
-            }
 
-            // 2. Open Virtual Speaker bridge (Capture endpoint receiving Meeting Speaker audio)
             if (!string.IsNullOrWhiteSpace(_config.VirtualSpeakerCaptureDeviceId))
-            {
                 _virtualSpeakerIn = InputCaptureRuntime.TryOpen(enumerator, _config.VirtualSpeakerCaptureDeviceId);
-                if (_virtualSpeakerIn is null)
-                    warnings.Add("虚拟扬声器采集端打开失败，将无法接收远端会议声音。");
-            }
 
-            // 3. Optional Room Speaker
             if (!string.IsNullOrWhiteSpace(_config.RoomSpeakerRenderDeviceId))
-            {
                 _roomSpeakerOut = OutputEndpointRuntime.TryOpen(enumerator, _config.RoomSpeakerRenderDeviceId);
-                if (_roomSpeakerOut is null)
-                    warnings.Add("会议室公共音箱打开失败。");
-            }
 
-            // 4. Open all participant channels (Capture Mic + optional Paired Headset Render)
             _channels.Clear();
             foreach (var chCfg in _config.Channels)
             {
@@ -156,18 +335,12 @@ public sealed class AudioRoutingEngine : IDisposable
                     continue;
 
                 var cap = InputCaptureRuntime.TryOpen(enumerator, chCfg.CaptureDeviceId);
-                if (cap is null)
-                    warnings.Add($"输入通道「{chCfg.Label}」采集打开失败。");
-
                 OutputEndpointRuntime? render = null;
                 if (!string.IsNullOrWhiteSpace(chCfg.PairedRenderDeviceId))
-                {
                     render = OutputEndpointRuntime.TryOpen(enumerator, chCfg.PairedRenderDeviceId);
-                    if (render is null)
-                        warnings.Add($"通道「{chCfg.Label}」配对耳机听筒打开失败。");
-                }
 
                 var runtime = new ChannelRuntime(chCfg, cap, render);
+                runtime.Aec.DelayMs = chCfg.AcousticDelayMs;
                 _channels[chCfg.ChannelId] = runtime;
             }
 
@@ -182,11 +355,13 @@ public sealed class AudioRoutingEngine : IDisposable
             };
             _mixThread.Start();
         }
-        return warnings;
     }
 
     public void Stop()
     {
+        if (_recorder.IsRecording)
+            _recorder.Stop();
+
         lock (_lifecycleLock)
         {
             if (!_isRunning) return;
@@ -214,30 +389,108 @@ public sealed class AudioRoutingEngine : IDisposable
 
             _cts?.Dispose();
             _cts = null;
-            _autoMixer.Reset();
             _conferenceOutLevelDb = -90.0f;
             _remoteInLevelDb = -90.0f;
+            _roomSpeakerOutLevelDb = -90.0f;
+            _remoteDuckingGainLin = 1.0f;
         }
+    }
+
+    /// <summary>
+    /// Independently reconnects any dropped Bluetooth headset or USB dongle channel
+    /// without stopping the master mix thread or interrupting other participants.
+    /// </summary>
+    private void TryAutoReconnectDisconnectedChannels()
+    {
+        if (!_isRunning) return;
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            foreach (var ch in _channels.Values)
+            {
+                ch.TryReconnectIfDisconnected(enumerator);
+            }
+        }
+        catch { }
     }
 
     public EngineTelemetry GetTelemetry()
     {
         var chStats = new List<ChannelTelemetry>();
-        foreach (var ch in _channels.Values)
+
+        if (_isRunning)
         {
-            chStats.Add(new ChannelTelemetry(
-                ch.Config.ChannelId,
-                ch.Config.Label,
-                ch.Dsp.LastRmsDb,
-                ChannelDsp.LinearToDb(ch.LastDuganGain),
-                ch.Dsp.VoiceActive,
-                ch.Capture is not null,
-                ch.Capture?.RingBuffer.FillRatio ?? 0.0,
-                ch.Capture?.RingBuffer.CurrentResampleRatio ?? 1.0
-            ));
+            string? primaryId = _channels.Values
+                .Where(c => c.Capture is not null && !c.Capture.IsFaulted && c.Config.Enabled && !c.Config.Muted && c.Dsp.VoiceActive)
+                .OrderByDescending(c => c.LastDuganGain)
+                .Select(c => c.Config.ChannelId)
+                .FirstOrDefault();
+
+            foreach (var ch in _channels.Values)
+            {
+                var cap = ch.Capture;
+                bool connected = cap is not null && !cap.IsFaulted;
+                string state = connected ? "在线" : (ch.IsReconnecting ? "重连中" : "已断开");
+
+                chStats.Add(new ChannelTelemetry(
+                    ch.Config.ChannelId,
+                    ch.Config.Label,
+                    connected ? ch.Dsp.LastRmsDb : -90.0f,
+                    ChannelDsp.LinearToDb(ch.LastDuganGain),
+                    connected && ch.Dsp.VoiceActive,
+                    connected,
+                    state,
+                    cap?.NativeSampleRate ?? 0,
+                    cap?.RingBuffer.EstimatedLatencyMs ?? 0.0,
+                    cap?.RingBuffer.UnderrunCount ?? 0,
+                    cap?.RingBuffer.OverflowCount ?? 0,
+                    cap?.RingBuffer.HasRecentJitter ?? false,
+                    cap?.RingBuffer.CurrentResampleRatio ?? 1.0,
+                    ch.Config.ChannelId == primaryId,
+                    ch.Config.Muted
+                ));
+            }
+        }
+        else if (_isPreviewing)
+        {
+            foreach (var p in _previewCaptures.Values)
+            {
+                chStats.Add(new ChannelTelemetry(
+                    p.ChannelId,
+                    p.Label,
+                    p.LastRmsDb,
+                    0.0f,
+                    p.LastRmsDb > -45.0f,
+                    true,
+                    "试麦",
+                    p.NativeSampleRate,
+                    0.0,
+                    0,
+                    0,
+                    false,
+                    1.0,
+                    p.LastRmsDb > -38.0f,
+                    false
+                ));
+            }
         }
 
-        return new EngineTelemetry(_isRunning, _conferenceOutLevelDb, _remoteInLevelDb, chStats);
+        string denoiserBackend = SpectralDenoiser.IsNativeRnnoiseAvailable
+            ? "RNNoise AI (Native)"
+            : "内置自适应降噪";
+
+        return new EngineTelemetry(
+            _isRunning,
+            _isPreviewing,
+            _recorder.IsRecording,
+            _recorder.DurationText,
+            denoiserBackend,
+            _conferenceOutLevelDb,
+            _remoteInLevelDb,
+            _roomSpeakerOutLevelDb,
+            ChannelDsp.LinearToDb(_remoteDuckingGainLin),
+            chStats
+        );
     }
 
     private void MixLoop(CancellationToken ct)
@@ -248,55 +501,67 @@ public sealed class AudioRoutingEngine : IDisposable
         float[] remoteFrame = new float[FrameSamples];
         float[] confOutFrame = new float[FrameSamples];
         float[] headsetMixFrame = new float[FrameSamples];
+        var activeList = new List<ChannelRuntime>(16);
+        var duganInputs = new List<(string ChannelId, float[] Frame, bool Enabled)>(16);
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            nextTickMs += 10.0; // 10ms master tick (480 samples @ 48kHz)
-
-            // 1. Read remote conference audio from Virtual Speaker bridge
-            Array.Clear(remoteFrame);
-            if (_virtualSpeakerIn is not null)
+            try { SetThreadExecutionState(EsContinuous | EsSystemRequired); } catch { }
+            while (!ct.IsCancellationRequested)
             {
+            nextTickMs += 10.0;
+
+            Array.Clear(remoteFrame);
+            if (_virtualSpeakerIn is not null && !_virtualSpeakerIn.IsFaulted)
                 _virtualSpeakerIn.RingBuffer.ReadResampled(remoteFrame);
-            }
             _remoteInLevelDb = Math.Clamp(ComputeRmsDb(remoteFrame), -90.0f, 0.0f);
 
-            // 2. Read & run per-channel DSP for every participant
-            var activeList = _channels.Values.ToList();
-            var duganInputs = new List<(string ChannelId, float[] Frame, bool Enabled)>(activeList.Count);
+            activeList.Clear();
+            foreach (var item in _channels.Values) activeList.Add(item);
+            duganInputs.Clear();
+            bool globalDenoiser = _config.EnableGlobalDenoiser;
 
             foreach (var ch in activeList)
             {
                 Array.Clear(ch.WorkFrame);
-                if (ch.Capture is not null && ch.Config.Enabled)
+                var cap = ch.Capture;
+                if (cap is not null && !cap.IsFaulted && ch.Config.Enabled && !ch.Config.Muted)
                 {
-                    // Always drain ring buffer to prevent overflow and stale audio upon unmuting
-                    ch.Capture.RingBuffer.ReadResampled(ch.WorkFrame);
-                    if (ch.Config.Muted)
+                    cap.RingBuffer.ReadResampled(ch.WorkFrame);
+                    if (_config.EnableSoftwareAec && _config.RoomSpeakerEnabled && _roomSpeakerOut is not null && ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone)
                     {
-                        Array.Clear(ch.WorkFrame);
-                        ch.Dsp.ResetMeter();
+                        ch.Aec.ProcessInPlace(ch.WorkFrame, remoteFrame);
                     }
-                    else
-                    {
-                        ch.Dsp.ProcessInPlace(
-                            ch.WorkFrame,
-                            ch.Config.InputGainDb,
-                            ch.Config.NoiseGateThresholdDb,
-                            ch.Config.EnableHighPass,
-                            ch.Config.EnableAgc
-                        );
-                    }
+                    ch.Dsp.ProcessInPlace(
+                        ch.WorkFrame,
+                        ch.Config.InputGainDb,
+                        ch.Config.NoiseGateThresholdDb,
+                        ch.Config.EnableHighPass,
+                        ch.Config.EnableAgc,
+                        globalDenoiser && ch.Config.EnableDenoiser
+                    );
                 }
 
-                bool feedsConf = ch.Config.Enabled && !ch.Config.Muted && ch.Config.SendToConference;
+                // Write isolated clean post-DSP speaker track & VAD timeline if multitrack recording is active
+                if (_recorder.IsRecording)
+                {
+                    _recorder.WriteTrackFrame(ch.Config.ChannelId, ch.WorkFrame);
+                    _recorder.UpdateVadState(ch.Config.ChannelId, ch.Config.Label, cap is not null && !cap.IsFaulted && !ch.Config.Muted && ch.Dsp.VoiceActive);
+                }
+
+                bool feedsConf = cap is not null && !cap.IsFaulted && ch.Config.Enabled && !ch.Config.Muted && ch.Config.SendToConference;
                 duganInputs.Add((ch.Config.ChannelId, ch.WorkFrame, feedsConf));
             }
 
-            // 3. Compute Dugan Gain-Sharing weights for conference uplink
             var duganGains = _autoMixer.ComputeGains(duganInputs, _config.EnableDuganAutoMix);
 
-            // 4. Sum conference uplink -> Virtual Mic
+            // Smooth Remote PA Ducking: when Room PA is loudly playing remote speech, attenuate tabletop speakerphone mics
+            // (Jabra) to suppress acoustic echo from PA -> Jabra, while keeping in-ear headset mics at full gain for free interruption.
+            bool paPlayingRemote = _config.EnableRemoteDucking && _config.RoomSpeakerEnabled && _roomSpeakerOut is not null && _remoteInLevelDb > -42.0f;
+            float duckTarget = paPlayingRemote ? ChannelDsp.DbToLinear(_config.RemoteDuckingAttenuationDb) : 1.0f;
+            float duckCoeff = duckTarget < _remoteDuckingGainLin ? 0.35f : 0.08f; // fast attack (~25ms), smooth release (~180ms)
+            _remoteDuckingGainLin += (duckTarget - _remoteDuckingGainLin) * duckCoeff;
+
             Array.Clear(confOutFrame);
             float confMasterLin = ChannelDsp.DbToLinear(_config.ConferenceMasterGainDb);
 
@@ -308,7 +573,8 @@ public sealed class AudioRoutingEngine : IDisposable
                 if (!ch.Config.Enabled || ch.Config.Muted || !ch.Config.SendToConference || dg <= 0.0f)
                     continue;
 
-                float g = dg * confMasterLin;
+                float roleDuck = ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone ? _remoteDuckingGainLin : 1.0f;
+                float g = dg * confMasterLin * roleDuck;
                 for (int i = 0; i < FrameSamples; i++)
                     confOutFrame[i] += ch.WorkFrame[i] * g;
             }
@@ -319,13 +585,20 @@ public sealed class AudioRoutingEngine : IDisposable
             _conferenceOutLevelDb = Math.Clamp(ComputeRmsDb(confOutFrame), -90.0f, 0.0f);
             _virtualMicOut?.WriteMonoFrame(confOutFrame);
 
-            // 5. Distribute N-1 Mix-Minus to each participant's headset (Remote + Other Local Teammates, NEVER self)
+            if (_recorder.IsRecording)
+            {
+                _recorder.WriteTrackFrame("__remote__", remoteFrame);
+                _recorder.WriteTrackFrame("__master__", confOutFrame);
+                _recorder.UpdateVadState("__remote__", "远端参会人", _remoteInLevelDb > -45.0f);
+            }
+
             float remoteLin = ChannelDsp.DbToLinear(_config.RemoteReturnGainDb);
             float intercomLin = ChannelDsp.DbToLinear(_config.LocalIntercomGainDb);
 
             foreach (var target in activeList)
             {
-                if (target.Render is null || !target.Config.Enabled)
+                var targetRender = target.Render;
+                if (targetRender is null || !target.Config.Enabled)
                     continue;
 
                 Array.Clear(headsetMixFrame);
@@ -341,7 +614,6 @@ public sealed class AudioRoutingEngine : IDisposable
                 {
                     foreach (var src in activeList)
                     {
-                        // N-1 rule: strictly exclude self to prevent Bluetooth echo/stutter!
                         if (src.Config.ChannelId == target.Config.ChannelId)
                             continue;
                         if (!src.Config.Enabled || src.Config.Muted || !src.Config.SendToLocalIntercom)
@@ -355,27 +627,35 @@ public sealed class AudioRoutingEngine : IDisposable
                 for (int i = 0; i < FrameSamples; i++)
                     headsetMixFrame[i] = MathF.Tanh(headsetMixFrame[i] * outGain);
 
-                target.Render.WriteMonoFrame(headsetMixFrame);
+                targetRender.WriteMonoFrame(headsetMixFrame);
             }
 
-            // 6. Optional Room Speaker (remote audio only, never local mics to prevent feedback)
-            if (_roomSpeakerOut is not null)
+            if (_roomSpeakerOut is not null && _config.RoomSpeakerEnabled)
             {
+                float roomGainLin = ChannelDsp.DbToLinear(_config.RoomSpeakerGainDb);
                 for (int i = 0; i < FrameSamples; i++)
-                    headsetMixFrame[i] = MathF.Tanh(remoteFrame[i] * remoteLin);
+                    headsetMixFrame[i] = MathF.Tanh(remoteFrame[i] * roomGainLin);
+                _roomSpeakerOutLevelDb = Math.Clamp(ComputeRmsDb(headsetMixFrame), -90.0f, 0.0f);
                 _roomSpeakerOut.WriteMonoFrame(headsetMixFrame);
             }
+            else
+            {
+                _roomSpeakerOutLevelDb = -90.0f;
+            }
 
-            // Precise hybrid sleep + spin wait to stay locked to 10ms master tick
             double remaining = nextTickMs - sw.Elapsed.TotalMilliseconds;
             if (remaining > 2.0)
                 Thread.Sleep((int)(remaining - 1.5));
             while (!ct.IsCancellationRequested && sw.Elapsed.TotalMilliseconds < nextTickMs)
                 Thread.SpinWait(50);
 
-            // Resync clock if OS stalled > 50ms
             if (sw.Elapsed.TotalMilliseconds - nextTickMs > 50.0)
                 nextTickMs = sw.Elapsed.TotalMilliseconds;
+            }
+        }
+        finally
+        {
+            try { SetThreadExecutionState(EsContinuous); } catch { }
         }
     }
 
@@ -387,16 +667,41 @@ public sealed class AudioRoutingEngine : IDisposable
         return ChannelDsp.LinearToDb(MathF.Sqrt(sumSq / Math.Max(1, frame.Length)));
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        _reconnectTimer.Dispose();
+        StopPreviewMeters();
+        Stop();
+        try { _watcherEnumerator.UnregisterEndpointNotificationCallback(_deviceWatcher); } catch { }
+        _watcherEnumerator.Dispose();
+        _recorder.Dispose();
+    }
+
+    private sealed class DeviceNotificationWatcher : IMMNotificationClient
+    {
+        private readonly Action<string> _onChanged;
+        public DeviceNotificationWatcher(Action<string> onChanged) => _onChanged = onChanged;
+
+        public void OnDeviceStateChanged(string deviceId, DeviceState newState) => _onChanged(deviceId);
+        public void OnDeviceAdded(string pwstrDeviceId) => _onChanged(pwstrDeviceId);
+        public void OnDeviceRemoved(string deviceId) => _onChanged(deviceId);
+        public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId) { }
+        public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
+    }
 
     private sealed class ChannelRuntime : IDisposable
     {
+        private readonly object _reconnectSync = new();
+        private volatile bool _needsReconnectCheck;
+
         public InputChannelConfig Config { get; }
-        public InputCaptureRuntime? Capture { get; }
-        public OutputEndpointRuntime? Render { get; }
+        public InputCaptureRuntime? Capture { get; private set; }
+        public OutputEndpointRuntime? Render { get; private set; }
         public ChannelDsp Dsp { get; } = new(MasterSampleRate);
+        public AcousticEchoCanceller Aec { get; } = new(960);
         public float[] WorkFrame { get; } = new float[FrameSamples];
         public float LastDuganGain { get; set; } = 1.0f;
+        public bool IsReconnecting { get; private set; }
 
         public ChannelRuntime(InputChannelConfig config, InputCaptureRuntime? capture, OutputEndpointRuntime? render)
         {
@@ -405,29 +710,69 @@ public sealed class AudioRoutingEngine : IDisposable
             Render = render;
         }
 
+        public void MarkNeedsReconnectCheck() => _needsReconnectCheck = true;
+
+        public void TryReconnectIfDisconnected(MMDeviceEnumerator enumerator)
+        {
+            bool capDown = Capture is null || Capture.IsFaulted;
+            bool renDown = !string.IsNullOrWhiteSpace(Config.PairedRenderDeviceId) && (Render is null || Render.IsFaulted);
+            if (!capDown && !renDown && !_needsReconnectCheck) return;
+
+            lock (_reconnectSync)
+            {
+                _needsReconnectCheck = false;
+                if (capDown)
+                {
+                    IsReconnecting = true;
+                    var old = Capture;
+                    var reopened = InputCaptureRuntime.TryOpen(enumerator, Config.CaptureDeviceId);
+                    if (reopened is not null)
+                    {
+                        Capture = reopened;
+                        old?.Dispose();
+                        IsReconnecting = false;
+                    }
+                }
+
+                if (renDown && !string.IsNullOrWhiteSpace(Config.PairedRenderDeviceId))
+                {
+                    var old = Render;
+                    var reopened = OutputEndpointRuntime.TryOpen(enumerator, Config.PairedRenderDeviceId);
+                    if (reopened is not null)
+                    {
+                        Render = reopened;
+                        old?.Dispose();
+                    }
+                }
+            }
+        }
+
         public void Dispose()
         {
             Capture?.Dispose();
             Render?.Dispose();
+            Dsp.Dispose();
         }
     }
 
-    /// <summary>
-    /// Wraps a WASAPI Capture device, downmixing and resampling any native device format
-    /// (e.g. Bluetooth HFP 16kHz mono or Line-In 44.1/48kHz stereo) into 48kHz mono float32.
-    /// </summary>
-    private sealed class InputCaptureRuntime : IDisposable
+    private sealed class PreviewCaptureRuntime : IDisposable
     {
         private readonly WasapiCapture _capture;
         private readonly BufferedWaveProvider _rawBuffer;
-        private readonly ISampleProvider _convertedProvider;
-        private readonly float[] _readScratch = new float[4096];
+        private readonly ISampleProvider _sampleProvider;
+        private readonly float[] _scratch = new float[2048];
 
-        public DriftCompensatingRingBuffer RingBuffer { get; } = new(16384, 1920);
+        public string ChannelId { get; }
+        public string Label { get; }
+        public int NativeSampleRate { get; }
+        public float LastRmsDb { get; private set; } = -90.0f;
 
-        private InputCaptureRuntime(MMDevice device)
+        private PreviewCaptureRuntime(MMDevice device, string channelId, string label)
         {
-            _capture = new WasapiCapture(device, true, 20);
+            ChannelId = channelId;
+            Label = label;
+            _capture = new WasapiCapture(device, true, 30);
+            NativeSampleRate = _capture.WaveFormat.SampleRate;
             _rawBuffer = new BufferedWaveProvider(_capture.WaveFormat)
             {
                 DiscardOnBufferOverflow = true,
@@ -435,29 +780,107 @@ public sealed class AudioRoutingEngine : IDisposable
             };
 
             ISampleProvider sp = _rawBuffer.ToSampleProvider();
-            if (sp.WaveFormat.Channels == 2)
+            if (sp.WaveFormat.Channels > 1)
                 sp = new StereoToMonoSampleProvider(sp);
-            else if (sp.WaveFormat.Channels > 2)
-                sp = new MultiChannelToMonoSampleProvider(sp);
+            _sampleProvider = sp;
+
+            _capture.DataAvailable += OnDataAvailable;
+            _capture.StartRecording();
+        }
+
+        public static PreviewCaptureRuntime? TryOpen(MMDeviceEnumerator enumerator, string chId, string deviceId, string label)
+        {
+            try
+            {
+                var dev = enumerator.GetDevice(deviceId);
+                return new PreviewCaptureRuntime(dev, chId, label);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void OnDataAvailable(object? sender, WaveInEventArgs e)
+        {
+            if (e.BytesRecorded <= 0) return;
+            _rawBuffer.AddSamples(e.Buffer, 0, e.BytesRecorded);
+
+            int read;
+            float sumSq = 0;
+            int total = 0;
+            while ((read = _sampleProvider.Read(_scratch, 0, _scratch.Length)) > 0)
+            {
+                for (int i = 0; i < read; i++)
+                    sumSq += _scratch[i] * _scratch[i];
+                total += read;
+            }
+
+            if (total > 0)
+            {
+                LastRmsDb = Math.Clamp(ChannelDsp.LinearToDb(MathF.Sqrt(sumSq / total)), -90.0f, 0.0f);
+            }
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                _capture.DataAvailable -= OnDataAvailable;
+                _capture.StopRecording();
+            }
+            catch { }
+            _capture.Dispose();
+        }
+    }
+
+    private sealed class InputCaptureRuntime : IDisposable
+    {
+        private readonly WasapiCapture _capture;
+        private readonly BufferedWaveProvider _rawBuffer;
+        private readonly ISampleProvider _convertedProvider;
+        private readonly float[] _readScratch = new float[4096];
+
+        public DriftCompensatingRingBuffer RingBuffer { get; } = new(16384, 1920, MasterSampleRate);
+        public int NativeSampleRate { get; }
+        public volatile bool IsFaulted;
+
+        private InputCaptureRuntime(MMDevice device)
+        {
+            _capture = new WasapiCapture(device, true, 20);
+            NativeSampleRate = _capture.WaveFormat.SampleRate;
+            _rawBuffer = new BufferedWaveProvider(_capture.WaveFormat)
+            {
+                DiscardOnBufferOverflow = true,
+                ReadFully = false
+            };
+
+            ISampleProvider sp = _rawBuffer.ToSampleProvider();
+            if (sp.WaveFormat.Channels > 1)
+                sp = new StereoToMonoSampleProvider(sp);
             if (sp.WaveFormat.SampleRate != MasterSampleRate)
                 sp = new WdlResamplingSampleProvider(sp, MasterSampleRate);
 
             _convertedProvider = sp;
             _capture.DataAvailable += OnDataAvailable;
+            _capture.RecordingStopped += (_, args) =>
+            {
+                if (args.Exception is not null)
+                    IsFaulted = true;
+            };
             _capture.StartRecording();
         }
 
         public static InputCaptureRuntime? TryOpen(MMDeviceEnumerator enumerator, string deviceId)
         {
-            MMDevice? dev = null;
             try
             {
-                dev = enumerator.GetDevice(deviceId);
+                var dev = enumerator.GetDevice(deviceId);
+                if (dev.State != DeviceState.Active) return null;
                 return new InputCaptureRuntime(dev);
             }
             catch
             {
-                dev?.Dispose();
                 return null;
             }
         }
@@ -486,157 +909,72 @@ public sealed class AudioRoutingEngine : IDisposable
         }
     }
 
-    /// <summary>
-    /// Wraps a WASAPI Render endpoint, accepting 48kHz mono float32 frames and converting
-    /// to the device's native mix format (sample rate &amp; channel count) for playback.
-    /// </summary>
     private sealed class OutputEndpointRuntime : IDisposable
     {
         private readonly WasapiOut _out;
         private readonly BufferedWaveProvider _buffer;
-        private readonly byte[] _byteScratch = new byte[FrameSamples * sizeof(float)];
+        private readonly byte[] _byteScratch = new byte[FrameSamples * 2 * sizeof(float)];
+        public volatile bool IsFaulted;
 
         private OutputEndpointRuntime(MMDevice device)
         {
-            var monoFormat = WaveFormat.CreateIeeeFloatWaveFormat(MasterSampleRate, 1);
-            _buffer = new BufferedWaveProvider(monoFormat)
+            var format = WaveFormat.CreateIeeeFloatWaveFormat(MasterSampleRate, 2);
+            _buffer = new BufferedWaveProvider(format)
             {
                 BufferDuration = TimeSpan.FromMilliseconds(160),
-                DiscardOnBufferOverflow = true,
-                ReadFully = true
+                DiscardOnBufferOverflow = true
             };
 
-            var mixFormat = device.AudioClient.MixFormat;
-            ISampleProvider sp = _buffer.ToSampleProvider();
-            if (mixFormat.SampleRate != MasterSampleRate)
-                sp = new WdlResamplingSampleProvider(sp, mixFormat.SampleRate);
-
-            if (mixFormat.Channels == 2)
-                sp = new MonoToStereoSampleProvider(sp);
-            else if (mixFormat.Channels > 2)
-                sp = new MonoToMultiChannelSampleProvider(sp, mixFormat.Channels);
-
-            _out = InitWithFallback(device, sp);
+            _out = new WasapiOut(device, AudioClientShareMode.Shared, true, 25);
+            _out.PlaybackStopped += (_, args) =>
+            {
+                if (args.Exception is not null)
+                    IsFaulted = true;
+            };
+            _out.Init(_buffer);
             _out.Play();
-        }
-
-        private static WasapiOut InitWithFallback(MMDevice device, ISampleProvider provider)
-        {
-            var wasapiOut = new WasapiOut(device, AudioClientShareMode.Shared, true, 25);
-            try
-            {
-                wasapiOut.Init(provider);
-                return wasapiOut;
-            }
-            catch
-            {
-                wasapiOut.Dispose();
-                var fallbackOut = new WasapiOut(device, AudioClientShareMode.Shared, false, 25);
-                fallbackOut.Init(provider);
-                return fallbackOut;
-            }
         }
 
         public static OutputEndpointRuntime? TryOpen(MMDeviceEnumerator enumerator, string deviceId)
         {
-            MMDevice? dev = null;
             try
             {
-                dev = enumerator.GetDevice(deviceId);
+                var dev = enumerator.GetDevice(deviceId);
+                if (dev.State != DeviceState.Active) return null;
                 return new OutputEndpointRuntime(dev);
             }
             catch
             {
-                dev?.Dispose();
                 return null;
             }
         }
 
         public void WriteMonoFrame(ReadOnlySpan<float> monoFrame)
         {
+            if (IsFaulted) return;
             int offset = 0;
             for (int i = 0; i < monoFrame.Length; i++)
             {
-                BitConverter.TryWriteBytes(_byteScratch.AsSpan(offset, 4), monoFrame[i]);
+                float s = monoFrame[i];
+                BitConverter.TryWriteBytes(_byteScratch.AsSpan(offset, 4), s);
+                offset += 4;
+                BitConverter.TryWriteBytes(_byteScratch.AsSpan(offset, 4), s);
                 offset += 4;
             }
-            _buffer.AddSamples(_byteScratch, 0, offset);
+            try
+            {
+                _buffer.AddSamples(_byteScratch, 0, offset);
+            }
+            catch
+            {
+                IsFaulted = true;
+            }
         }
 
         public void Dispose()
         {
             try { _out.Stop(); } catch { }
             _out.Dispose();
-        }
-    }
-
-    private sealed class MultiChannelToMonoSampleProvider : ISampleProvider
-    {
-        private readonly ISampleProvider _source;
-        private readonly int _channels;
-        private float[] _sourceBuffer = Array.Empty<float>();
-
-        public WaveFormat WaveFormat { get; }
-
-        public MultiChannelToMonoSampleProvider(ISampleProvider source)
-        {
-            _source = source;
-            _channels = source.WaveFormat.Channels;
-            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, 1);
-        }
-
-        public int Read(float[] buffer, int offset, int count)
-        {
-            int needed = count * _channels;
-            if (_sourceBuffer.Length < needed)
-                _sourceBuffer = new float[needed];
-
-            int read = _source.Read(_sourceBuffer, 0, needed);
-            int frames = read / _channels;
-            for (int f = 0; f < frames; f++)
-            {
-                float sum = 0.0f;
-                int baseIdx = f * _channels;
-                for (int c = 0; c < _channels; c++)
-                    sum += _sourceBuffer[baseIdx + c];
-                buffer[offset + f] = sum / _channels;
-            }
-            return frames;
-        }
-    }
-
-    private sealed class MonoToMultiChannelSampleProvider : ISampleProvider
-    {
-        private readonly ISampleProvider _source;
-        private readonly int _channels;
-        private float[] _sourceBuffer = Array.Empty<float>();
-
-        public WaveFormat WaveFormat { get; }
-
-        public MonoToMultiChannelSampleProvider(ISampleProvider source, int channels)
-        {
-            _source = source;
-            _channels = channels;
-            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, channels);
-        }
-
-        public int Read(float[] buffer, int offset, int count)
-        {
-            int framesRequested = count / _channels;
-            if (_sourceBuffer.Length < framesRequested)
-                _sourceBuffer = new float[framesRequested];
-
-            int framesRead = _source.Read(_sourceBuffer, 0, framesRequested);
-            for (int f = 0; f < framesRead; f++)
-            {
-                float s = _sourceBuffer[f];
-                int baseIdx = offset + f * _channels;
-                buffer[baseIdx] = s;
-                buffer[baseIdx + 1] = s;
-                for (int c = 2; c < _channels; c++)
-                    buffer[baseIdx + c] = 0.0f;
-            }
-            return framesRead * _channels;
         }
     }
 }

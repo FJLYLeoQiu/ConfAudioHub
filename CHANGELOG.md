@@ -1,5 +1,15 @@
 # Changelog — ConfAudioHub 完整版本修订清单
 
+## [v0.6.0] - 2026-12-12
+- **P0 稳定性与热更新升级（不中断会议）**：
+  - **配置热更新**：`AudioRoutingEngine.UpdateConfig` 仅在更换虚拟声卡桥接端点时重建引擎；会议中开关 Dugan / 降噪、增删单路设备改为单通道热同步，不再整机断声。
+  - **`DuganAutoMixer` 真·零 GC 优化**：复用内部字典缓存，彻底消除 10ms 实时混音热路径的每帧字典堆分配。
+  - **软件 AEC 覆盖扩展**：支持在多台全向麦同桌并排（>=2 路）或开启 3.5mm 大厅音响时启用 NLMS AEC，单台 Jabra 保留其内置硬件 AEC 避免双层吃音。
+  - **手机局域网遥控鉴权**：5188 遥控服务启动时生成随机 8 位会话 Token（自动附在显示链接 `?token=xxxx` 中），所有状态/控制接口均校验 `X-Auth-Token` 与同源防 CSRF，未授权请求返回 `401`。
+  - **录音全链路容灾**：开录即原子写入 `session_manifest.json`，每 5 秒随 WAV 文件头一起原子刷盘 `speech_segments.json`，断电不再丢失参会人清单与时间轴。
+  - **真机蓝牙体验优化**：蓝牙 HFP 设备自动放宽缓冲水位至 50ms，且忽略启动 500ms 预热、改为 5 秒内持续 >=3 次异常才报 `⚠ 抖动`；设备名含「耳机 / Headset / Ear / Buds」自动预判为 `🎧 入耳耳机`。
+  - **开源工程底盘**：新增 MIT `LICENSE` 与 `tests/ConfAudioHub.UnitTests` 自动化单元测试（覆盖 Dugan、环形缓冲、NLMS AEC 与录音容灾），并接入 GitHub Actions 自动测试门禁。
+
 ## [v0.5.6] - 2026-12-10
 - **真机首测热修复与暗黑提示框补全**：
   - 修复 `SoftwareAecCheckBox_Changed` / `RemoteDuckingCheckBox_Changed` 在 `InitializeComponent()` 期间触发空引用导致启动静默闪退的问题。

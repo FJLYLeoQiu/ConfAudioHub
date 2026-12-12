@@ -1,15 +1,17 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
 namespace ConfAudioHub.Services;
 
 /// <summary>
-/// Lightweight local-LAN HTTP remote control companion on port 5188.
-/// Allows a moderator on a phone/tablet browser to view live mic statuses and trigger
-/// Mute All, Unmute All, Private Discussion, or Recording without walking to the host PC.
+/// Lightweight local-LAN HTTP remote control companion on port 5188 (v0.6.0 token-authenticated).
+/// Generates a per-session random 8-hex-char access token embedded in DisplayUrl (`?token=...`)
+/// and validates every API request via X-Auth-Token header or query parameter to prevent
+/// unauthorized LAN interference or cross-site POST (CSRF) commands.
 /// </summary>
 public sealed class LanRemoteControlServer : IDisposable
 {
@@ -17,9 +19,11 @@ public sealed class LanRemoteControlServer : IDisposable
     private readonly Action<string> _handleCommand;
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
+    private string _sessionToken = string.Empty;
 
     public bool IsRunning { get; private set; }
     public string DisplayUrl { get; private set; } = string.Empty;
+    public string SessionToken => _sessionToken;
 
     public LanRemoteControlServer(Func<object> getStatus, Action<string> handleCommand)
     {
@@ -31,18 +35,19 @@ public sealed class LanRemoteControlServer : IDisposable
     {
         if (IsRunning) return true;
         _cts = new CancellationTokenSource();
+        _sessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
 
         // Try wildcard LAN binding first; fallback to localhost if non-admin URLACL blocks '+'
         if (!TryStartListener($"http://+:{port}/"))
         {
             if (!TryStartListener($"http://localhost:{port}/"))
                 return false;
-            DisplayUrl = $"http://localhost:{port}/";
+            DisplayUrl = $"http://localhost:{port}/?token={_sessionToken}";
         }
         else
         {
             string lanIp = GetLocalLanIpv4() ?? "localhost";
-            DisplayUrl = $"http://{lanIp}:{port}/";
+            DisplayUrl = $"http://{lanIp}:{port}/?token={_sessionToken}";
         }
 
         IsRunning = true;
@@ -69,6 +74,7 @@ public sealed class LanRemoteControlServer : IDisposable
     public void Stop()
     {
         IsRunning = false;
+        _sessionToken = string.Empty;
         try { _cts?.Cancel(); } catch { }
         try { _listener?.Stop(); _listener?.Close(); } catch { }
         _listener = null;
@@ -92,13 +98,43 @@ public sealed class LanRemoteControlServer : IDisposable
         }
     }
 
+    private bool IsAuthorized(HttpListenerRequest req)
+    {
+        if (string.IsNullOrEmpty(_sessionToken)) return false;
+        string? provided = req.Headers["X-Auth-Token"];
+        if (string.IsNullOrEmpty(provided))
+            provided = req.QueryString["token"];
+        if (string.IsNullOrEmpty(provided)) return false;
+
+        byte[] a = Encoding.UTF8.GetBytes(provided.Trim());
+        byte[] b = Encoding.UTF8.GetBytes(_sessionToken);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    private static bool IsSameOriginOrAbsent(HttpListenerRequest req)
+    {
+        string? origin = req.Headers["Origin"];
+        if (string.IsNullOrWhiteSpace(origin)) return true;
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri)) return false;
+        string? hostHeader = req.UserHostName;
+        if (string.IsNullOrWhiteSpace(hostHeader)) return true;
+        string expectedHost = hostHeader.Split(':')[0];
+        return string.Equals(originUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase);
+    }
+
     private void ProcessRequest(HttpListenerContext ctx)
     {
         try
         {
             string path = ctx.Request.Url?.AbsolutePath?.ToLowerInvariant() ?? "/";
+
             if (path == "/api/status")
             {
+                if (!IsAuthorized(ctx.Request))
+                {
+                    WriteResponse(ctx.Response, "{\"error\":\"unauthorized\"}", "application/json; charset=utf-8", 401);
+                    return;
+                }
                 string json = JsonSerializer.Serialize(_getStatus(), new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
                 WriteResponse(ctx.Response, json, "application/json; charset=utf-8");
                 return;
@@ -106,6 +142,11 @@ public sealed class LanRemoteControlServer : IDisposable
 
             if (path.StartsWith("/api/cmd/") && ctx.Request.HttpMethod == "POST")
             {
+                if (!IsAuthorized(ctx.Request) || !IsSameOriginOrAbsent(ctx.Request))
+                {
+                    WriteResponse(ctx.Response, "{\"error\":\"unauthorized\"}", "application/json; charset=utf-8", 401);
+                    return;
+                }
                 string cmd = path["/api/cmd/".Length..];
                 _handleCommand(cmd);
                 WriteResponse(ctx.Response, "{\"ok\":true}", "application/json; charset=utf-8");
@@ -120,9 +161,10 @@ public sealed class LanRemoteControlServer : IDisposable
         }
     }
 
-    private static void WriteResponse(HttpListenerResponse resp, string body, string contentType)
+    private static void WriteResponse(HttpListenerResponse resp, string body, string contentType, int statusCode = 200)
     {
         byte[] data = Encoding.UTF8.GetBytes(body);
+        resp.StatusCode = statusCode;
         resp.ContentType = contentType;
         resp.ContentLength64 = data.Length;
         resp.OutputStream.Write(data, 0, data.Length);
@@ -187,10 +229,19 @@ public sealed class LanRemoteControlServer : IDisposable
     <div id="list"></div>
   </div>
 <script>
-async function send(c){ await fetch('/api/cmd/'+c,{method:'POST'}); refresh(); }
+let token = new URLSearchParams(window.location.search).get('token') || '';
+if (!token) { token = prompt('请输入电脑端 ConfAudioHub 显示的访问口令（token）：') || ''; }
+function authHeaders(){ return { 'X-Auth-Token': token }; }
+async function send(c){
+  const r = await fetch('/api/cmd/'+c, { method:'POST', headers: authHeaders() });
+  if (r.status === 401) { document.getElementById('hdr').textContent = '🔒 鉴权失败：请使用电脑端带 token 的完整链接'; return; }
+  refresh();
+}
 async function refresh(){
   try{
-    const r = await fetch('/api/status'); const d = await r.json();
+    const r = await fetch('/api/status', { headers: authHeaders() });
+    if (r.status === 401) { document.getElementById('hdr').textContent = '🔒 未授权：请使用电脑端带 token 的完整链接'; return; }
+    const d = await r.json();
     document.getElementById('hdr').textContent = (d.isRunning?'🟢 混音运行中':'⚪ 已停止') + ' · 接入 ' + d.channels.length + ' 路' + (d.isRecording?' · ⏺ 录制中':'');
     document.getElementById('list').innerHTML = d.channels.map(c =>
       `<div class="ch"><span>${c.isPrimarySpeaker?'🗣️ ':''}${c.label}</span><span class="pill ${c.voiceActive?'live':''}">${c.muted?'已静音':(c.voiceActive?'发言中':c.connectionState)}</span></div>`

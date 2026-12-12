@@ -8,14 +8,17 @@ namespace ConfAudioHub.Services;
 /// <summary>
 /// Records per-speaker isolated 48kHz 16-bit mono WAV tracks plus remote conference audio
 /// and the mixed master track into a timestamped session folder.
-/// v0.5.0 upgrades:
-/// - Periodic 5-second WAV header flush so unexpected power-off/crash never corrupts recorded audio.
-/// - Automatic VAD speech timeline (`speech_segments.json`) for zero-silence LLM/Whisper transcription.
+/// v0.6.0 crash-safe upgrades:
+/// - Writes `session_manifest.json` immediately on Start (atomic temp-file swap).
+/// - Periodically flushes WAV headers AND atomically persists `speech_segments.json` every 5s
+///   so unexpected power-off/crash preserves audio, participant manifest, and VAD timeline.
 /// </summary>
 public sealed class MultitrackRecorder : IDisposable
 {
     private const int FlushIntervalFrames = 500; // 500 * 10ms = 5 seconds
     private const int SilenceMergeMs = 350;      // merge brief pauses < 350ms within same utterance
+
+    private static readonly JsonSerializerOptions PrettyJsonOpts = new() { WriteIndented = true };
 
     private sealed class VadTracker
     {
@@ -52,14 +55,16 @@ public sealed class MultitrackRecorder : IDisposable
     public string DurationText =>
         _isRecording ? (DateTime.UtcNow - _startedUtc).ToString(@"hh\:mm\:ss") : "00:00:00";
 
-    public string Start(IReadOnlyList<(string ChannelId, string Label)> activeChannels)
+    public string Start(IReadOnlyList<(string ChannelId, string Label)> activeChannels, string? customBaseDir = null)
     {
         lock (_sync)
         {
             if (_isRecording && _sessionDir is not null)
                 return _sessionDir;
 
-            string baseDir = Path.Combine(AppContext.BaseDirectory, "Recordings");
+            string baseDir = string.IsNullOrWhiteSpace(customBaseDir)
+                ? Path.Combine(AppContext.BaseDirectory, "Recordings")
+                : customBaseDir;
             string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
             _sessionDir = Path.Combine(baseDir, $"Meeting_{stamp}");
             Directory.CreateDirectory(_sessionDir);
@@ -88,6 +93,11 @@ public sealed class MultitrackRecorder : IDisposable
 
             _startedUtc = DateTime.UtcNow;
             _isRecording = true;
+
+            // Crash-safe: persist initial manifest and empty timeline immediately on Start
+            PersistManifestLocked(stoppedAtLocal: null);
+            PersistSegmentsLocked();
+
             return _sessionDir;
         }
     }
@@ -164,6 +174,7 @@ public sealed class MultitrackRecorder : IDisposable
                 {
                     try { w.Flush(); } catch { }
                 }
+                PersistSegmentsLocked();
             }
         }
     }
@@ -188,33 +199,49 @@ public sealed class MultitrackRecorder : IDisposable
             }
             _writers.Clear();
 
-            if (_sessionDir is not null)
-            {
-                var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
-                try
-                {
-                    var manifest = new
-                    {
-                        startedAtLocal = _startedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
-                        stoppedAtLocal = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-                        sampleRate = 48000,
-                        channels = 1,
-                        bitDepth = 16,
-                        crashSafeFlushSeconds = 5,
-                        tracks = _trackManifest
-                    };
-                    string manifestPath = Path.Combine(_sessionDir, "session_manifest.json");
-                    File.WriteAllText(manifestPath, JsonSerializer.Serialize(manifest, jsonOpts));
-
-                    var sortedSegments = _segments.OrderBy(s => s.StartMs).ToList();
-                    string segPath = Path.Combine(_sessionDir, "speech_segments.json");
-                    File.WriteAllText(segPath, JsonSerializer.Serialize(sortedSegments, jsonOpts));
-                }
-                catch { }
-            }
+            PersistManifestLocked(stoppedAtLocal: DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            PersistSegmentsLocked();
 
             return _sessionDir;
         }
+    }
+
+    private void PersistManifestLocked(string? stoppedAtLocal)
+    {
+        if (_sessionDir is null) return;
+        try
+        {
+            var manifest = new
+            {
+                startedAtLocal = _startedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+                stoppedAtLocal = stoppedAtLocal ?? "in-progress",
+                sampleRate = 48000,
+                channels = 1,
+                bitDepth = 16,
+                crashSafeFlushSeconds = 5,
+                tracks = _trackManifest
+            };
+            WriteJsonAtomic(Path.Combine(_sessionDir, "session_manifest.json"), manifest);
+        }
+        catch { }
+    }
+
+    private void PersistSegmentsLocked()
+    {
+        if (_sessionDir is null) return;
+        try
+        {
+            var sortedSegments = _segments.OrderBy(s => s.StartMs).ToList();
+            WriteJsonAtomic(Path.Combine(_sessionDir, "speech_segments.json"), sortedSegments);
+        }
+        catch { }
+    }
+
+    private static void WriteJsonAtomic(string targetPath, object payload)
+    {
+        string tmpPath = targetPath + ".tmp";
+        File.WriteAllText(tmpPath, JsonSerializer.Serialize(payload, PrettyJsonOpts));
+        File.Move(tmpPath, targetPath, overwrite: true);
     }
 
     private static string SanitizeFileName(string name)

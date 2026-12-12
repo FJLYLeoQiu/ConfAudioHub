@@ -253,14 +253,18 @@ public partial class MainWindow : Window
                 {
                     row.ApplySavedConfig(prev);
                 }
-                else if (!string.IsNullOrWhiteSpace(cap.ContainerId))
+                else
                 {
-                    // Auto-pair Capture & Render on the exact same USB Bluetooth Dongle via ContainerId
-                    var matchingRender = renders.FirstOrDefault(r =>
-                        !string.IsNullOrWhiteSpace(r.ContainerId) &&
-                        r.ContainerId.Equals(cap.ContainerId, StringComparison.OrdinalIgnoreCase));
-                    if (matchingRender is not null)
-                        row.PairedRenderDeviceId = matchingRender.Id;
+                    row.DeviceRole = InferDefaultDeviceRole(cap.Name);
+                    if (!string.IsNullOrWhiteSpace(cap.ContainerId))
+                    {
+                        // Auto-pair Capture & Render on the exact same USB Bluetooth Dongle via ContainerId
+                        var matchingRender = renders.FirstOrDefault(r =>
+                            !string.IsNullOrWhiteSpace(r.ContainerId) &&
+                            r.ContainerId.Equals(cap.ContainerId, StringComparison.OrdinalIgnoreCase));
+                        if (matchingRender is not null)
+                            row.PairedRenderDeviceId = matchingRender.Id;
+                    }
                 }
 
                 row.LiveParamChanged += OnRowLiveParamChanged;
@@ -778,16 +782,41 @@ public partial class MainWindow : Window
         _engine.SetRoomSpeakerLive(RoomSpkEnabledToggle.IsChecked == true, db);
     }
 
+    private static ChannelDeviceRole InferDefaultDeviceRole(string deviceName)
+    {
+        if (string.IsNullOrWhiteSpace(deviceName))
+            return ChannelDeviceRole.Speakerphone;
+        bool isSpeakerphone =
+            deviceName.Contains("Speak", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Speakerphone", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("全向", StringComparison.OrdinalIgnoreCase);
+        if (isSpeakerphone)
+            return ChannelDeviceRole.Speakerphone;
+
+        bool isHeadset =
+            deviceName.Contains("耳机", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Headset", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Hands-Free", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Ear", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Buds", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("AirPods", StringComparison.OrdinalIgnoreCase);
+        return isHeadset ? ChannelDeviceRole.InEarHeadset : ChannelDeviceRole.Speakerphone;
+    }
+
     private void DuganCheckBox_Changed(object sender, RoutedEventArgs e)
     {
-        if (_suppressReload) return;
-        if (_engine.IsRunning) ApplyAndPersistConfig();
+        if (_suppressReload || DenoiserCheckBox is null) return;
+        _engine.SetDspFlagsLive(DuganCheckBox.IsChecked == true, DenoiserCheckBox.IsChecked == true);
+        _savedConfig = BuildConfigFromUi();
+        PersistConfig(_savedConfig);
     }
 
     private void DenoiserCheckBox_Changed(object sender, RoutedEventArgs e)
     {
-        if (_suppressReload) return;
-        if (_engine.IsRunning) ApplyAndPersistConfig();
+        if (_suppressReload || DuganCheckBox is null) return;
+        _engine.SetDspFlagsLive(DuganCheckBox.IsChecked == true, DenoiserCheckBox.IsChecked == true);
+        _savedConfig = BuildConfigFromUi();
+        PersistConfig(_savedConfig);
     }
 
     private void RemoteDuckingCheckBox_Changed(object sender, RoutedEventArgs e)

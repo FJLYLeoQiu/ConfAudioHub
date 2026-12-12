@@ -96,17 +96,98 @@ public sealed class AudioRoutingEngine : IDisposable
 
     public void UpdateConfig(EngineConfig newConfig)
     {
-        bool wasRunning;
+        bool needFullRestart = false;
         lock (_lifecycleLock)
         {
-            wasRunning = _isRunning;
+            bool wasRunning = _isRunning;
+            var oldConfig = _config;
             _config = newConfig;
+
+            if (!wasRunning)
+                return;
+
+            // Only restart the entire audio engine if a virtual bridge endpoint changed.
+            // Channel additions/removals and DSP parameter edits are hot-applied without dropping audio.
+            bool bridgeChanged =
+                !string.Equals(oldConfig.VirtualMicRenderDeviceId, newConfig.VirtualMicRenderDeviceId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(oldConfig.VirtualSpeakerCaptureDeviceId, newConfig.VirtualSpeakerCaptureDeviceId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(oldConfig.RoomSpeakerRenderDeviceId, newConfig.RoomSpeakerRenderDeviceId, StringComparison.OrdinalIgnoreCase);
+
+            if (bridgeChanged)
+            {
+                needFullRestart = true;
+            }
+            else
+            {
+                HotSyncChannelsLocked(newConfig);
+            }
         }
 
-        if (wasRunning)
+        if (needFullRestart)
         {
             Stop();
             Start();
+        }
+    }
+
+    public void SetDspFlagsLive(bool enableDuganAutoMix, bool enableGlobalDenoiser)
+    {
+        lock (_lifecycleLock)
+        {
+            _config.EnableDuganAutoMix = enableDuganAutoMix;
+            _config.EnableGlobalDenoiser = enableGlobalDenoiser;
+        }
+    }
+
+    private void HotSyncChannelsLocked(EngineConfig newConfig)
+    {
+        var desired = newConfig.Channels
+            .Where(c => c.Enabled && !string.IsNullOrWhiteSpace(c.CaptureDeviceId))
+            .ToDictionary(c => c.ChannelId, StringComparer.OrdinalIgnoreCase);
+
+        // 1. Dispose removed or disabled channels without touching active peers
+        foreach (var existingId in _channels.Keys.ToList())
+        {
+            if (!desired.ContainsKey(existingId) && _channels.TryRemove(existingId, out var removed))
+            {
+                removed.Dispose();
+            }
+        }
+
+        // 2. Update unchanged channels in place; open only newly added or rebound channels
+        MMDeviceEnumerator? enumerator = null;
+        try
+        {
+            foreach (var (chId, chCfg) in desired)
+            {
+                if (_channels.TryGetValue(chId, out var existing))
+                {
+                    bool sameCap = string.Equals(existing.Config.CaptureDeviceId, chCfg.CaptureDeviceId, StringComparison.OrdinalIgnoreCase);
+                    bool sameRen = string.Equals(existing.Config.PairedRenderDeviceId ?? string.Empty, chCfg.PairedRenderDeviceId ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                    if (sameCap && sameRen)
+                    {
+                        existing.Config = chCfg;
+                        existing.Aec.DelayMs = chCfg.AcousticDelayMs;
+                        continue;
+                    }
+                    if (_channels.TryRemove(chId, out var oldRt))
+                        oldRt.Dispose();
+                }
+
+                enumerator ??= new MMDeviceEnumerator();
+                var cap = InputCaptureRuntime.TryOpen(enumerator, chCfg.CaptureDeviceId);
+                OutputEndpointRuntime? render = null;
+                if (!string.IsNullOrWhiteSpace(chCfg.PairedRenderDeviceId))
+                    render = OutputEndpointRuntime.TryOpen(enumerator, chCfg.PairedRenderDeviceId);
+
+                var runtime = new ChannelRuntime(chCfg, cap, render);
+                runtime.Aec.DelayMs = chCfg.AcousticDelayMs;
+                _channels[chId] = runtime;
+            }
+        }
+        finally
+        {
+            enumerator?.Dispose();
         }
     }
 
@@ -521,6 +602,13 @@ public sealed class AudioRoutingEngine : IDisposable
             foreach (var item in _channels.Values) activeList.Add(item);
             duganInputs.Clear();
             bool globalDenoiser = _config.EnableGlobalDenoiser;
+            int activeSpeakerphoneCount = 0;
+            for (int i = 0; i < activeList.Count; i++)
+            {
+                if (activeList[i].Config.Enabled && activeList[i].Config.DeviceRole == ChannelDeviceRole.Speakerphone)
+                    activeSpeakerphoneCount++;
+            }
+            bool softwareAecNeeded = (_config.RoomSpeakerEnabled && _roomSpeakerOut is not null) || activeSpeakerphoneCount >= 2;
 
             foreach (var ch in activeList)
             {
@@ -529,7 +617,7 @@ public sealed class AudioRoutingEngine : IDisposable
                 if (cap is not null && !cap.IsFaulted && ch.Config.Enabled && !ch.Config.Muted)
                 {
                     cap.RingBuffer.ReadResampled(ch.WorkFrame);
-                    if (_config.EnableSoftwareAec && _config.RoomSpeakerEnabled && _roomSpeakerOut is not null && ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone)
+                    if (_config.EnableSoftwareAec && softwareAecNeeded && ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone)
                     {
                         ch.Aec.ProcessInPlace(ch.WorkFrame, remoteFrame);
                     }
@@ -695,7 +783,7 @@ public sealed class AudioRoutingEngine : IDisposable
         private readonly object _reconnectSync = new();
         private volatile bool _needsReconnectCheck;
 
-        public InputChannelConfig Config { get; }
+        public InputChannelConfig Config { get; set; }
         public InputCaptureRuntime? Capture { get; private set; }
         public OutputEndpointRuntime? Render { get; private set; }
         public ChannelDsp Dsp { get; } = new(MasterSampleRate);
@@ -842,7 +930,7 @@ public sealed class AudioRoutingEngine : IDisposable
         private readonly ISampleProvider _convertedProvider;
         private readonly float[] _readScratch = new float[4096];
 
-        public DriftCompensatingRingBuffer RingBuffer { get; } = new(16384, 1920, MasterSampleRate);
+        public DriftCompensatingRingBuffer RingBuffer { get; }
         public int NativeSampleRate { get; }
         public volatile bool IsFaulted;
 
@@ -850,6 +938,11 @@ public sealed class AudioRoutingEngine : IDisposable
         {
             _capture = new WasapiCapture(device, true, 20);
             NativeSampleRate = _capture.WaveFormat.SampleRate;
+            bool isBluetoothBursty = NativeSampleRate <= 24000 ||
+                device.FriendlyName.Contains("Hands-Free", StringComparison.OrdinalIgnoreCase) ||
+                device.FriendlyName.Contains("Bluetooth", StringComparison.OrdinalIgnoreCase) ||
+                device.FriendlyName.Contains("耳机", StringComparison.OrdinalIgnoreCase);
+            RingBuffer = new DriftCompensatingRingBuffer(16384, isBluetoothBursty ? 2400 : 1920, MasterSampleRate);
             _rawBuffer = new BufferedWaveProvider(_capture.WaveFormat)
             {
                 DiscardOnBufferOverflow = true,

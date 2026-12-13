@@ -1,3 +1,6 @@
+using ConfAudioHub.Models;
+using ConfAudioHub.Engine;
+using System.Text.Json;
 using System.Diagnostics;
 using System.IO;
 using ConfAudioHub.Dsp;
@@ -355,5 +358,129 @@ public sealed class CoreAudioTests
 
         // Must stay comfortably inside the 200ms real-time budget (even on shared CI VMs)
         Assert.True(sw.ElapsedMilliseconds < 200, $"4-ch 1920-tap SIMD AEC took {sw.ElapsedMilliseconds}ms for 200ms audio");
+    }
+
+    [Fact]
+    public void MicQualityAnalyzer_ComputesRealSnrClippingAndQualityScore()
+    {
+        var clean = new MicQualityAnalyzer();
+        var clipped = new MicQualityAnalyzer();
+        var quietNoise = new float[480];
+        var speech = new float[480];
+        var distorted = new float[480];
+
+        var rng = new Random(99);
+        for (int i = 0; i < 480; i++)
+        {
+            quietNoise[i] = (float)(rng.NextDouble() * 0.002 - 0.001); // ~ -65 dBFS
+            speech[i] = 0.18f * MathF.Sin(2f * MathF.PI * 500f * i / 48000f); // ~ -18 dBFS
+            distorted[i] = Math.Clamp(2.5f * MathF.Sin(2f * MathF.PI * 500f * i / 48000f), -1.0f, 1.0f);
+        }
+
+        // Establish ambient noise floor first
+        for (int f = 0; f < 15; f++)
+        {
+            clean.AnalyzeFrame(quietNoise, true, false, false, false, false, 0, -1f);
+            clipped.AnalyzeFrame(quietNoise, true, false, false, false, false, 0, -1f);
+        }
+
+        for (int f = 0; f < 15; f++)
+        {
+            clean.AnalyzeFrame(speech, true, false, false, true, false, 0, -1f);
+            clipped.AnalyzeFrame(distorted, true, false, false, true, true, 5, 0.8f);
+        }
+
+        Assert.True(clean.LastEstimatedSnrDb > 20f, $"Clean speech should have high estimated SNR (got {clean.LastEstimatedSnrDb})");
+        Assert.Equal(0f, clean.LastClippingRatio);
+        Assert.True(clean.LastVadProbability > 0.7f);
+        Assert.Equal(DeviceHealthStatus.Healthy, clean.LastHealthStatus);
+
+        Assert.True(clipped.LastClippingRatio > 0.3f, $"Clipped frame should report high clipping ratio (got {clipped.LastClippingRatio})");
+        Assert.Equal(DeviceHealthStatus.Degraded, clipped.LastHealthStatus);
+        Assert.True(clean.LastQualityScore > clipped.LastQualityScore + 15f,
+            $"Clean mic ({clean.LastQualityScore}) should significantly outscore clipped/jittery mic ({clipped.LastQualityScore})");
+
+        // Muted or disconnected mic must score 0
+        clean.AnalyzeFrame(speech, false, true, false, false, false, 0, -1f);
+        Assert.Equal(DeviceHealthStatus.Faulted, clean.LastHealthStatus);
+        Assert.Equal(0f, clean.LastQualityScore);
+    }
+
+    [Fact]
+    public void MicQualityAnalyzer_EchoResidualReflectsAecAttenuation()
+    {
+        var aec = new AcousticEchoCanceller(480) { DelayMs = 0 };
+        var far = new float[480];
+        var mic = new float[480];
+        var rng = new Random(77);
+
+        // Silent far-end -> echo residual must be -1 (not fabricated)
+        aec.ProcessInPlace(mic, far);
+        Assert.Equal(-1.0f, aec.LastEchoResidualRatio);
+
+        float earlyResidual = 0f;
+        float lateResidual = 0f;
+        for (int frame = 0; frame < 45; frame++)
+        {
+            for (int i = 0; i < 480; i++)
+            {
+                far[i] = (float)(rng.NextDouble() * 0.4 - 0.2);
+                mic[i] = far[i] * 0.5f;
+            }
+            aec.ProcessInPlace(mic, far);
+            if (frame == 0) earlyResidual = aec.LastEchoResidualRatio;
+            if (frame == 44) lateResidual = aec.LastEchoResidualRatio;
+        }
+
+        Assert.InRange(earlyResidual, 0.0f, 1.0f);
+        Assert.True(lateResidual >= 0f && lateResidual < earlyResidual * 0.3f,
+            $"Expected AEC echo residual ratio to drop after convergence (early={earlyResidual}, late={lateResidual})");
+    }
+
+    [Fact]
+    public void DeviceClockManager_TracksDriftPpmAndFlagsUnalignedClock()
+    {
+        var clockMgr = new DeviceClockManager();
+        var rb = new DriftCompensatingRingBuffer(capacityPow2: 16384, targetFillSamples: 1920, sampleRate: 48000);
+        var frame = new float[480];
+        var outBuf = new float[480];
+
+        // Fill near target (4 frames = 1920 samples = 40ms) -> should be aligned
+        for (int i = 0; i < 4; i++) rb.Write(frame);
+        rb.ReadResampled(outBuf);
+        clockMgr.UpdateFromRingBuffer("mic1", 48000, rb, isConnected: true);
+
+        Assert.True(clockMgr.TryGetMetrics("mic1", out var aligned));
+        Assert.True(aligned.IsClockAligned);
+        Assert.Equal(48000, aligned.NativeSampleRate);
+        Assert.NotEqual(DateTime.MinValue, aligned.LastCaptureUtc);
+
+        // Overfill buffer far beyond target (+100ms latency error) -> should flag unaligned
+        for (int i = 0; i < 16; i++) rb.Write(frame);
+        rb.ReadResampled(outBuf);
+        clockMgr.UpdateFromRingBuffer("mic1", 48000, rb, isConnected: true);
+
+        Assert.True(clockMgr.TryGetMetrics("mic1", out var unaligned));
+        Assert.False(unaligned.IsClockAligned);
+
+        // Disconnected channel -> must report unaligned
+        clockMgr.UpdateFromRingBuffer("mic1", 48000, rb, isConnected: false);
+        Assert.True(clockMgr.TryGetMetrics("mic1", out var disc));
+        Assert.False(disc.IsClockAligned);
+    }
+
+    [Fact]
+    public void InputChannelConfig_V07ProfileFieldsHaveBackwardCompatibleDefaults()
+    {
+        // Old v0.6.1 JSON without ZoneId/MicRole/Priority/LayoutX/LayoutY/EnableSmartPickup
+        string legacyJson = "{\"virtualMicRenderDeviceId\":\"dev1\",\"channels\":[{\"channelId\":\"c1\",\"label\":\"前排左\"}]}";
+        var cfg = JsonSerializer.Deserialize<EngineConfig>(legacyJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+
+        Assert.NotNull(cfg);
+        Assert.False(cfg!.EnableSmartPickup);
+        Assert.Single(cfg.Channels);
+        Assert.Equal("table-center", cfg.Channels[0].ZoneId);
+        Assert.Equal(MicRole.Table, cfg.Channels[0].MicRole);
+        Assert.Equal(50, cfg.Channels[0].Priority);
     }
 }

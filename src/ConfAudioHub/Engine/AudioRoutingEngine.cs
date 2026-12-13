@@ -13,12 +13,12 @@ using NAudio.Wave.SampleProviders;
 namespace ConfAudioHub.Engine;
 
 /// <summary>
-/// Full-featured real-time WASAPI audio routing engine (v0.6.1):
+/// Full-featured real-time WASAPI audio routing engine (v0.4):
 /// - Hot-plug IMMNotificationClient watcher + independent single-channel auto-reconnect
 /// - Lightweight pre-check mic preview mode (LED metering before starting meeting)
 /// - Headset pairing chime generator ("响一声" test tone)
 /// - 10ms master-clock 48kHz float32 mixing, Dugan Auto-Mix, Adaptive/RNNoise Denoiser, N-1 Intercom
-/// - Simultaneous isolated per-speaker WAV multitrack recording (zero-blocking audio path)
+/// - Simultaneous isolated per-speaker WAV multitrack recording
 /// </summary>
 public sealed class AudioRoutingEngine : IDisposable
 {
@@ -28,6 +28,7 @@ public sealed class AudioRoutingEngine : IDisposable
     private readonly object _lifecycleLock = new();
     private readonly DuganAutoMixer _autoMixer = new();
     private readonly MultitrackRecorder _recorder = new();
+    private readonly DeviceClockManager _clockManager = new();
     private readonly ConcurrentDictionary<string, ChannelRuntime> _channels = new();
     private readonly ConcurrentDictionary<string, PreviewCaptureRuntime> _previewCaptures = new();
     private readonly ConcurrentQueue<IDisposable> _pendingDispose = new();
@@ -201,6 +202,7 @@ public sealed class AudioRoutingEngine : IDisposable
         {
             if (!desired.ContainsKey(existingId) && _channels.TryRemove(existingId, out var removed))
             {
+                _clockManager.RemoveChannel(existingId);
                 _pendingDispose.Enqueue(removed);
             }
         }
@@ -536,6 +538,7 @@ public sealed class AudioRoutingEngine : IDisposable
             foreach (var ch in _channels.Values)
                 ch.Dispose();
             _channels.Clear();
+            _clockManager.Clear();
             DrainPendingDisposals();
 
             _virtualMicOut?.Dispose();
@@ -637,6 +640,7 @@ public sealed class AudioRoutingEngine : IDisposable
                 bool connected = cap is not null && !cap.IsFaulted;
                 string state = connected ? "在线" : (ch.IsReconnecting ? "重连中" : "已断开");
 
+                _clockManager.TryGetMetrics(ch.Config.ChannelId, out var clk);
                 chStats.Add(new ChannelTelemetry(
                     ch.Config.ChannelId,
                     ch.Config.Label,
@@ -652,7 +656,18 @@ public sealed class AudioRoutingEngine : IDisposable
                     cap?.RingBuffer.HasRecentJitter ?? false,
                     cap?.RingBuffer.CurrentResampleRatio ?? 1.0,
                     ch.Config.ChannelId == primaryId,
-                    ch.Config.Muted
+                    ch.Config.Muted,
+                    ch.QualityAnalyzer.LastPeakDb,
+                    ch.QualityAnalyzer.LastVadProbability,
+                    ch.QualityAnalyzer.LastEstimatedSnrDb,
+                    ch.QualityAnalyzer.LastClippingRatio,
+                    ch.QualityAnalyzer.LastEchoResidualRatio,
+                    ch.QualityAnalyzer.LastQualityScore,
+                    clk.EstimatedDriftPpm,
+                    clk.IsClockAligned,
+                    ch.Config.ZoneId,
+                    ch.Config.MicRole.ToString(),
+                    ch.QualityAnalyzer.LastHealthStatus.ToString()
                 ));
             }
         }
@@ -717,6 +732,42 @@ public sealed class AudioRoutingEngine : IDisposable
         );
     }
 
+    public List<DeviceClockMetrics> GetClockMetricsSnapshot() => _clockManager.GetAllSnapshots();
+
+    public List<MicQualityMetrics> GetMicQualitySnapshots()
+    {
+        var list = new List<MicQualityMetrics>(_channels.Count);
+        foreach (var ch in _channels.Values)
+            list.Add(ch.QualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, ch.Config.Muted));
+        return list;
+    }
+
+    public List<MicDeviceProfile> GetMicProfilesSnapshot()
+    {
+        lock (_lifecycleLock)
+        {
+            return _config.Channels.Select(c =>
+            {
+                bool online = _channels.TryGetValue(c.ChannelId, out var rt) && rt.Capture is not null && !rt.Capture.IsFaulted;
+                return new MicDeviceProfile
+                {
+                    DeviceId = c.CaptureDeviceId,
+                    DisplayName = c.Label,
+                    ZoneId = c.ZoneId,
+                    ZoneName = c.ZoneName,
+                    MicRole = c.MicRole,
+                    Priority = c.Priority,
+                    Enabled = c.Enabled,
+                    LayoutX = c.LayoutX,
+                    LayoutY = c.LayoutY,
+                    LastKnownState = online ? "在线" : "离线",
+                    ContainerId = c.ContainerId,
+                    HardwareSlot = c.HardwareSlot
+                };
+            }).ToList();
+        }
+    }
+
     private void MixLoop(CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -761,6 +812,7 @@ public sealed class AudioRoutingEngine : IDisposable
             float roomPaGainLin = roomPaPlaying ? ChannelDsp.DbToLinear(_config.RoomSpeakerGainDb) : 0.0f;
             float remoteLin = ChannelDsp.DbToLinear(_config.RemoteReturnGainDb);
 
+
             foreach (var ch in activeList)
             {
                 Array.Clear(ch.WorkFrame);
@@ -799,6 +851,24 @@ public sealed class AudioRoutingEngine : IDisposable
                     Array.Clear(ch.WorkFrame);
                     ch.Dsp.ResetMeter();
                 }
+
+                // Zero-GC Stage 2 quality & clock telemetry update (strictly in-memory, no locks/IO)
+                bool aecRan = capAlive && !ch.Config.Muted && _config.EnableSoftwareAec && softwareAecNeeded && ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone;
+                float echoRes = aecRan ? ch.Aec.LastEchoResidualRatio : -1.0f;
+                long drops = cap is not null ? (cap.RingBuffer.UnderrunCount + cap.RingBuffer.OverflowCount) : 0;
+                bool jitter = cap?.RingBuffer.HasRecentJitter ?? false;
+                if (cap is not null)
+                    _clockManager.UpdateFromRingBuffer(ch.Config.ChannelId, cap.NativeSampleRate, cap.RingBuffer, capAlive);
+                ch.QualityAnalyzer.AnalyzeFrame(
+                    ch.WorkFrame,
+                    isConnected: capAlive,
+                    isFaulted: cap?.IsFaulted ?? false,
+                    isMuted: ch.Config.Muted,
+                    dspVoiceActive: ch.Dsp.VoiceActive,
+                    hasRecentJitter: jitter,
+                    droppedFrames: drops,
+                    echoResidualRatio: echoRes
+                );
 
                 // Write isolated clean post-DSP speaker track & VAD timeline (muted to silence during private discussion)
                 if (_recorder.IsRecording)
@@ -860,7 +930,6 @@ public sealed class AudioRoutingEngine : IDisposable
                 _recorder.WriteTrackFrame("__master__", confOutFrame);
                 _recorder.UpdateVadState("__remote__", "远端参会人", _remoteInLevelDb > -45.0f);
             }
-
             float intercomLin = ChannelDsp.DbToLinear(_config.LocalIntercomGainDb);
 
             foreach (var target in activeList)
@@ -979,6 +1048,7 @@ public sealed class AudioRoutingEngine : IDisposable
         public OutputEndpointRuntime? Render { get; private set; }
         public ChannelDsp Dsp { get; } = new(MasterSampleRate);
         public AcousticEchoCanceller Aec { get; } = new(1920);
+        public MicQualityAnalyzer QualityAnalyzer { get; } = new();
         public float[] WorkFrame { get; } = new float[FrameSamples];
         public float[] AecRefFrame { get; } = new float[FrameSamples];
         public float LastDuganGain { get; set; } = 1.0f;

@@ -12,17 +12,20 @@ public sealed class AcousticEchoCanceller
     private readonly int _taps;
     private readonly float[] _weights;
     private readonly float[] _refHistory;
-    private readonly float[] _delayRing = new float[MaxDelaySamples + 960];
+    private readonly float[] _delayRing;
     private int _histPos;
     private int _delayWritePos;
     private volatile int _delaySamples;
 
-    public AcousticEchoCanceller(int filterLengthSamples = 960) // 20ms active window @ 48kHz
+    public AcousticEchoCanceller(int filterLengthSamples = 1920) // 40ms active window @ 48kHz
     {
         _taps = Math.Max(240, filterLengthSamples);
         _weights = new float[_taps];
         _refHistory = new float[_taps];
+        _delayRing = new float[MaxDelaySamples + _taps];
     }
+
+    public int FilterLengthSamples => _taps;
 
     public int DelayMs
     {

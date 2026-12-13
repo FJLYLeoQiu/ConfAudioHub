@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -8,15 +9,32 @@ using System.Text.Json;
 namespace ConfAudioHub.Services;
 
 /// <summary>
-/// Lightweight local-LAN HTTP remote control companion on port 5188 (v0.6.0 token-authenticated).
-/// Generates a per-session random 8-hex-char access token embedded in DisplayUrl (`?token=...`)
-/// and validates every API request via X-Auth-Token header or query parameter to prevent
-/// unauthorized LAN interference or cross-site POST (CSRF) commands.
+/// Lightweight local-LAN HTTP remote control companion on port 5188 (v0.6.1 hardened):
+/// - 128-bit cryptographically random per-session token delivered via URL fragment (`#token=...`)
+///   so the token is never transmitted in HTTP query strings, server logs, or Referer headers.
+/// - API endpoints authenticate strictly via `X-Auth-Token` header with fixed-time comparison.
+/// - POST control commands enforce strict `Origin` header validation (missing or mismatched Origin rejected).
+/// - Per-IP sliding-window rate limiting and brute-force auth lockout (429 Too Many Requests).
+/// - Mobile UI renders all dynamic device/channel fields via `document.createElement` + `textContent` (zero XSS).
 /// </summary>
 public sealed class LanRemoteControlServer : IDisposable
 {
+    private const int MaxRequestsPerWindow = 40;
+    private const int RateWindowSeconds = 10;
+    private const int MaxAuthFailuresBeforeLockout = 5;
+    private const int AuthLockoutSeconds = 60;
+
+    private sealed class ClientRateState
+    {
+        public readonly object Sync = new();
+        public readonly Queue<DateTime> RequestTimestamps = new();
+        public int FailedAuthCount;
+        public DateTime LockoutUntilUtc = DateTime.MinValue;
+    }
+
     private readonly Func<object> _getStatus;
     private readonly Action<string> _handleCommand;
+    private readonly ConcurrentDictionary<string, ClientRateState> _clientRates = new();
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
     private string _sessionToken = string.Empty;
@@ -36,7 +54,9 @@ public sealed class LanRemoteControlServer : IDisposable
     {
         if (IsRunning) return true;
         _cts = new CancellationTokenSource();
-        _sessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+        _clientRates.Clear();
+        // 128-bit cryptographically random session token (32 lowercase hex chars)
+        _sessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
 
         // Try wildcard LAN binding first; fallback to localhost if non-admin URLACL blocks '+'
         if (!TryStartListener($"http://+:{port}/"))
@@ -44,13 +64,13 @@ public sealed class LanRemoteControlServer : IDisposable
             if (!TryStartListener($"http://localhost:{port}/"))
                 return false;
             IsLocalhostOnly = true;
-            DisplayUrl = $"http://localhost:{port}/?token={_sessionToken}";
+            DisplayUrl = $"http://localhost:{port}/#token={_sessionToken}";
         }
         else
         {
             string? lanIp = GetLocalLanIpv4();
             IsLocalhostOnly = string.IsNullOrWhiteSpace(lanIp);
-            DisplayUrl = $"http://{(lanIp ?? "localhost")}:{port}/?token={_sessionToken}";
+            DisplayUrl = $"http://{(lanIp ?? "localhost")}:{port}/#token={_sessionToken}";
         }
 
         IsRunning = true;
@@ -79,6 +99,7 @@ public sealed class LanRemoteControlServer : IDisposable
         IsRunning = false;
         IsLocalhostOnly = false;
         _sessionToken = string.Empty;
+        _clientRates.Clear();
         try { _cts?.Cancel(); } catch { }
         try { _listener?.Stop(); _listener?.Close(); } catch { }
         _listener = null;
@@ -102,12 +123,57 @@ public sealed class LanRemoteControlServer : IDisposable
         }
     }
 
+    private bool CheckRateLimit(string clientIp)
+    {
+        var now = DateTime.UtcNow;
+        var state = _clientRates.GetOrAdd(clientIp, _ => new ClientRateState());
+        lock (state.Sync)
+        {
+            if (now < state.LockoutUntilUtc)
+                return false;
+
+            while (state.RequestTimestamps.Count > 0 &&
+                   (now - state.RequestTimestamps.Peek()).TotalSeconds > RateWindowSeconds)
+            {
+                state.RequestTimestamps.Dequeue();
+            }
+
+            if (state.RequestTimestamps.Count >= MaxRequestsPerWindow)
+                return false;
+
+            state.RequestTimestamps.Enqueue(now);
+            return true;
+        }
+    }
+
+    private void RecordAuthFailure(string clientIp)
+    {
+        var state = _clientRates.GetOrAdd(clientIp, _ => new ClientRateState());
+        lock (state.Sync)
+        {
+            state.FailedAuthCount++;
+            if (state.FailedAuthCount >= MaxAuthFailuresBeforeLockout)
+            {
+                state.LockoutUntilUtc = DateTime.UtcNow.AddSeconds(AuthLockoutSeconds);
+                state.FailedAuthCount = 0;
+            }
+        }
+    }
+
+    private void ResetAuthFailures(string clientIp)
+    {
+        if (_clientRates.TryGetValue(clientIp, out var state))
+        {
+            lock (state.Sync)
+                state.FailedAuthCount = 0;
+        }
+    }
+
     private bool IsAuthorized(HttpListenerRequest req)
     {
         if (string.IsNullOrEmpty(_sessionToken)) return false;
+        // Strictly require X-Auth-Token header (never accept token in URL query string)
         string? provided = req.Headers["X-Auth-Token"];
-        if (string.IsNullOrEmpty(provided))
-            provided = req.QueryString["token"];
         if (string.IsNullOrEmpty(provided)) return false;
 
         byte[] a = Encoding.UTF8.GetBytes(provided.Trim());
@@ -115,30 +181,56 @@ public sealed class LanRemoteControlServer : IDisposable
         return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
     }
 
-    private static bool IsSameOriginOrAbsent(HttpListenerRequest req)
+    /// <summary>
+    /// Strict CSRF protection for state-changing POST requests: requires a present Origin header
+    /// whose scheme (http/https), host, and port match the request's Host header.
+    /// </summary>
+    public static bool IsStrictSameOrigin(string? originHeader, string? hostHeader, int localPort)
     {
-        string? origin = req.Headers["Origin"];
-        if (string.IsNullOrWhiteSpace(origin)) return true;
-        if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri)) return false;
-        string? hostHeader = req.UserHostName;
-        if (string.IsNullOrWhiteSpace(hostHeader)) return true;
-        string expectedHost = hostHeader.Split(':')[0];
-        return string.Equals(originUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(originHeader) || string.IsNullOrWhiteSpace(hostHeader))
+            return false;
+
+        if (!Uri.TryCreate(originHeader.Trim(), UriKind.Absolute, out var originUri))
+            return false;
+
+        if (originUri.Scheme != Uri.UriSchemeHttp && originUri.Scheme != Uri.UriSchemeHttps)
+            return false;
+
+        string expectedHost = hostHeader;
+        int expectedPort = localPort;
+        int colonIdx = hostHeader.LastIndexOf(':');
+        if (colonIdx > 0 && int.TryParse(hostHeader[(colonIdx + 1)..], out int parsedPort))
+        {
+            expectedHost = hostHeader[..colonIdx];
+            expectedPort = parsedPort;
+        }
+
+        return string.Equals(originUri.Host, expectedHost, StringComparison.OrdinalIgnoreCase) &&
+               originUri.Port == expectedPort;
     }
 
     private void ProcessRequest(HttpListenerContext ctx)
     {
         try
         {
+            string clientIp = ctx.Request.RemoteEndPoint?.Address?.ToString() ?? "unknown";
+            if (!CheckRateLimit(clientIp))
+            {
+                WriteResponse(ctx.Response, "{\"error\":\"rate_limited\"}", "application/json; charset=utf-8", 429);
+                return;
+            }
+
             string path = ctx.Request.Url?.AbsolutePath?.ToLowerInvariant() ?? "/";
 
             if (path == "/api/status")
             {
                 if (!IsAuthorized(ctx.Request))
                 {
+                    RecordAuthFailure(clientIp);
                     WriteResponse(ctx.Response, "{\"error\":\"unauthorized\"}", "application/json; charset=utf-8", 401);
                     return;
                 }
+                ResetAuthFailures(clientIp);
                 string json = JsonSerializer.Serialize(_getStatus(), new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
                 WriteResponse(ctx.Response, json, "application/json; charset=utf-8");
                 return;
@@ -146,11 +238,19 @@ public sealed class LanRemoteControlServer : IDisposable
 
             if (path.StartsWith("/api/cmd/") && ctx.Request.HttpMethod == "POST")
             {
-                if (!IsAuthorized(ctx.Request) || !IsSameOriginOrAbsent(ctx.Request))
+                int localPort = ctx.Request.Url?.Port ?? 5188;
+                if (!IsStrictSameOrigin(ctx.Request.Headers["Origin"], ctx.Request.UserHostName, localPort))
                 {
+                    WriteResponse(ctx.Response, "{\"error\":\"forbidden_origin\"}", "application/json; charset=utf-8", 403);
+                    return;
+                }
+                if (!IsAuthorized(ctx.Request))
+                {
+                    RecordAuthFailure(clientIp);
                     WriteResponse(ctx.Response, "{\"error\":\"unauthorized\"}", "application/json; charset=utf-8", 401);
                     return;
                 }
+                ResetAuthFailures(clientIp);
                 string cmd = path["/api/cmd/".Length..];
                 _handleCommand(cmd);
                 WriteResponse(ctx.Response, "{\"ok\":true}", "application/json; charset=utf-8");
@@ -170,6 +270,9 @@ public sealed class LanRemoteControlServer : IDisposable
         byte[] data = Encoding.UTF8.GetBytes(body);
         resp.StatusCode = statusCode;
         resp.ContentType = contentType;
+        resp.Headers["X-Content-Type-Options"] = "nosniff";
+        resp.Headers["Referrer-Policy"] = "no-referrer";
+        resp.Headers["Cache-Control"] = "no-store";
         resp.ContentLength64 = data.Length;
         resp.OutputStream.Write(data, 0, data.Length);
         resp.Close();
@@ -233,24 +336,53 @@ public sealed class LanRemoteControlServer : IDisposable
     <div id="list"></div>
   </div>
 <script>
-let token = new URLSearchParams(window.location.search).get('token') || '';
+let token = '';
+if (window.location.hash && window.location.hash.startsWith('#token=')) {
+  token = decodeURIComponent(window.location.hash.slice('#token='.length));
+  try { history.replaceState(null, '', '/'); } catch (e) {}
+}
 if (!token) { token = prompt('请输入电脑端 ConfAudioHub 显示的访问口令（token）：') || ''; }
 function authHeaders(){ return { 'X-Auth-Token': token }; }
 async function send(c){
-  const r = await fetch('/api/cmd/'+c, { method:'POST', headers: authHeaders() });
-  if (r.status === 401) { document.getElementById('hdr').textContent = '🔒 鉴权失败：请使用电脑端带 token 的完整链接'; return; }
+  const r = await fetch('/api/cmd/' + encodeURIComponent(c), { method:'POST', headers: authHeaders() });
+  if (r.status === 401 || r.status === 403) { document.getElementById('hdr').textContent = '🔒 鉴权失败：请使用电脑端最新完整链接'; return; }
+  if (r.status === 429) { document.getElementById('hdr').textContent = '⏳ 请求过于频繁，请稍后再试'; return; }
   refresh();
+}
+function renderChannels(channels){
+  const listEl = document.getElementById('list');
+  const nodes = [];
+  if (!Array.isArray(channels) || channels.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'sub';
+    empty.textContent = '暂无接入通道';
+    nodes.push(empty);
+  } else {
+    for (const c of channels) {
+      const row = document.createElement('div');
+      row.className = 'ch';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = (c.isPrimarySpeaker ? '🗣️ ' : '') + String(c.label ?? '');
+      const statusSpan = document.createElement('span');
+      statusSpan.className = c.voiceActive ? 'pill live' : 'pill';
+      statusSpan.textContent = c.muted ? '已静音' : (c.voiceActive ? '发言中' : String(c.connectionState ?? ''));
+      row.appendChild(nameSpan);
+      row.appendChild(statusSpan);
+      nodes.push(row);
+    }
+  }
+  listEl.replaceChildren(...nodes);
 }
 async function refresh(){
   try{
     const r = await fetch('/api/status', { headers: authHeaders() });
-    if (r.status === 401) { document.getElementById('hdr').textContent = '🔒 未授权：请使用电脑端带 token 的完整链接'; return; }
+    if (r.status === 401) { document.getElementById('hdr').textContent = '🔒 未授权：请使用电脑端带口令的完整链接'; return; }
+    if (r.status === 429) { document.getElementById('hdr').textContent = '⏳ 触发速率限制，请稍后刷新'; return; }
     const d = await r.json();
-    document.getElementById('hdr').textContent = (d.isRunning?'🟢 混音运行中':'⚪ 已停止') + ' · 接入 ' + d.channels.length + ' 路' + (d.isPrivateDiscussion?' · 🔒 私聊中':'') + (d.isRecording?' · ⏺ 录制中':'');
-    document.getElementById('list').innerHTML = d.channels.map(c =>
-      `<div class="ch"><span>${c.isPrimarySpeaker?'🗣️ ':''}${c.label}</span><span class="pill ${c.voiceActive?'live':''}">${c.muted?'已静音':(c.voiceActive?'发言中':c.connectionState)}</span></div>`
-    ).join('') || '<div class="sub">暂无接入通道</div>';
-  }catch(e){ document.getElementById('hdr').textContent='连接断开'; }
+    const chCount = Array.isArray(d.channels) ? d.channels.length : 0;
+    document.getElementById('hdr').textContent = (d.isRunning ? '🟢 混音运行中' : '⚪ 已停止') + ' · 接入 ' + chCount + ' 路' + (d.isPrivateDiscussion ? ' · 🔒 私聊中' : '') + (d.isRecording ? ' · ⏺ 录制中' : '');
+    renderChannels(d.channels);
+  }catch(e){ document.getElementById('hdr').textContent = '连接断开'; }
 }
 refresh(); setInterval(refresh, 800);
 </script>

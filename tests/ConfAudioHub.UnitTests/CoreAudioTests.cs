@@ -196,4 +196,92 @@ public sealed class CoreAudioTests
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public void AcousticEchoCanceller_AttenuatesPositiveDelayEchoAndPreservesDoubleTalk()
+    {
+        var aec = new AcousticEchoCanceller(1920) { DelayMs = 10 }; // 10ms = 480 samples
+        var rng = new Random(123);
+        var prevFar = new float[480];
+        var far = new float[480];
+        var mic = new float[480];
+        float initialErr = 0f, finalErr = 0f;
+
+        for (int frame = 0; frame < 60; frame++)
+        {
+            for (int i = 0; i < 480; i++)
+            {
+                far[i] = (float)(rng.NextDouble() * 2.0 - 1.0) * 0.45f;
+                // True echo arrives 10ms (1 full frame) after far-end reference
+                mic[i] = prevFar[i] * 0.45f;
+            }
+            aec.ProcessInPlace(mic, far);
+            float err = mic.Sum(s => s * s);
+            if (frame == 2) initialErr = err;
+            if (frame == 59) finalErr = err;
+            Array.Copy(far, prevFar, 480);
+        }
+
+        Assert.True(finalErr < initialErr * 0.25f, $"Expected positive-delay AEC attenuation (init={initialErr}, final={finalErr})");
+
+        // Double-talk check: strong near-end speech should NOT be cancelled out
+        for (int i = 0; i < 480; i++)
+        {
+            far[i] = 0.05f * MathF.Sin(2f * MathF.PI * 300f * i / 48000f);
+            mic[i] = 0.6f * MathF.Sin(2f * MathF.PI * 1000f * i / 48000f) + prevFar[i] * 0.45f;
+        }
+        float nearEnergyBefore = mic.Sum(s => s * s);
+        aec.ProcessInPlace(mic, far);
+        float nearEnergyAfter = mic.Sum(s => s * s);
+        Assert.True(nearEnergyAfter > nearEnergyBefore * 0.5f, "Double-talk near-end speech should be preserved");
+    }
+
+    [Fact]
+    public void MultitrackRecorder_WritesFullMixTrackAndDetectsIncompleteSession()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "ConfAudioHub_Tests_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            using var recorder = new MultitrackRecorder();
+            string sessionDir = recorder.Start(new[] { ("ch1", "主持人") }, customBaseDir: tempRoot);
+
+            Assert.Equal(RecorderState.Recording, recorder.State);
+            var incompleteBeforeStop = MultitrackRecorder.FindIncompleteSessions(tempRoot);
+            Assert.Contains(sessionDir, incompleteBeforeStop);
+
+            var frame = new float[480];
+            Array.Fill(frame, 0.2f);
+            for (int i = 0; i < 5; i++)
+            {
+                recorder.WriteTrackFrame("ch1", frame);
+                recorder.WriteTrackFrame("__fullmix__", frame);
+                recorder.WriteTrackFrame("__master__", frame);
+            }
+
+            recorder.Stop();
+            Assert.Equal(RecorderState.Stopped, recorder.State);
+            Assert.True(File.Exists(Path.Combine(sessionDir, "98_完整会议混音.wav")));
+            Assert.True(File.Exists(Path.Combine(sessionDir, "99_本地上行混音.wav")));
+
+            string manifestJson = File.ReadAllText(Path.Combine(sessionDir, "session_manifest.json"));
+            Assert.Contains("\"droppedFrames\": 0", manifestJson);
+            Assert.DoesNotContain(sessionDir, MultitrackRecorder.FindIncompleteSessions(tempRoot));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LanRemoteControlServer_StrictSameOriginRejectsMissingOrCrossOrigin()
+    {
+        Assert.True(LanRemoteControlServer.IsStrictSameOrigin("http://192.168.1.10:5188", "192.168.1.10:5188", 5188));
+        Assert.True(LanRemoteControlServer.IsStrictSameOrigin("http://localhost:5188", "localhost:5188", 5188));
+        Assert.False(LanRemoteControlServer.IsStrictSameOrigin(null, "localhost:5188", 5188));
+        Assert.False(LanRemoteControlServer.IsStrictSameOrigin("", "localhost:5188", 5188));
+        Assert.False(LanRemoteControlServer.IsStrictSameOrigin("http://evil.example:5188", "192.168.1.10:5188", 5188));
+        Assert.False(LanRemoteControlServer.IsStrictSameOrigin("http://192.168.1.10:9999", "192.168.1.10:5188", 5188));
+    }
 }

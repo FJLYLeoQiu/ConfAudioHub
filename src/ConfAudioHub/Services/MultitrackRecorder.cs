@@ -6,19 +6,31 @@ using NAudio.Wave;
 
 namespace ConfAudioHub.Services;
 
+public enum RecorderState
+{
+    Stopped,
+    Recording,
+    Stopping,
+    Faulted
+}
+
 /// <summary>
-/// Records per-speaker isolated 48kHz 16-bit mono WAV tracks plus remote conference audio
-/// and the mixed master track into a timestamped session folder.
-/// v0.6.0 stability upgrades:
-/// - Pre-start free disk space check (>= 100 MB).
-/// - Dedicated background I/O thread with pooled PCM buffers so MixLoop never blocks on disk or crashes on disk-full.
-/// - Writes `session_manifest.json` immediately on Start (atomic temp-file swap) and flushes WAV + `speech_segments.json` every 5s.
+/// Records per-speaker isolated 48kHz 16-bit mono WAV tracks plus remote conference audio,
+/// local conference uplink mix, and full conference mix (local + remote) into a collision-proof
+/// timestamped session folder under %LocalAppData%\ConfAudioHub\Recordings.
+/// v0.6.1 reliability upgrades:
+/// - Explicit state machine (Stopped / Recording / Stopping / Faulted) and per-session isolated context.
+/// - Single-owner I/O thread writer disposal eliminates Stop() vs WriterLoop race conditions.
+/// - Per-track dropped-frame counters, high-watermark warnings, auto-stop on sustained drops, and manifest diagnostics.
+/// - Startup scan for incomplete (`in-progress`) sessions left by crashes.
 /// </summary>
 public sealed class MultitrackRecorder : IDisposable
 {
     private const int FlushIntervalFrames = 500; // 500 * 10ms = 5 seconds
     private const int SilenceMergeMs = 350;      // merge brief pauses < 350ms within same utterance
     private const int MaxQueuedItems = 4096;     // bounded backlog to prevent unbounded RAM if disk stalls
+    private const int HighWatermarkItems = 3072; // 75% queue warning threshold
+    private const int MaxConsecutiveDrops = 50;  // 50 dropped frames -> fault & auto-stop
     private const long MinFreeDiskBytes = 100L * 1024 * 1024; // 100 MB minimum free space
 
     private static readonly JsonSerializerOptions PrettyJsonOpts = new()
@@ -51,95 +63,150 @@ public sealed class MultitrackRecorder : IDisposable
         public int ByteCount { get; init; }
     }
 
-    private readonly object _sync = new();
-    private readonly ConcurrentDictionary<string, WaveFileWriter> _writers = new();
-    private readonly ConcurrentDictionary<string, VadTracker> _vadTrackers = new();
-    private readonly List<object> _trackManifest = new();
-    private readonly List<SpeechSegment> _segments = new();
+    /// <summary>
+    /// Isolated mutable state for a single recording session so a new session can never collide
+    /// with a still-draining or faulted previous session.
+    /// </summary>
+    private sealed class RecordingSession
+    {
+        public readonly object Sync = new();
+        public readonly ConcurrentDictionary<string, WaveFileWriter> Writers = new();
+        public readonly ConcurrentDictionary<string, VadTracker> VadTrackers = new();
+        public readonly ConcurrentDictionary<string, long> DroppedFramesByTrack = new();
+        public readonly List<object> TrackManifest = new();
+        public readonly List<SpeechSegment> Segments = new();
+        public readonly List<string> Warnings = new();
+        public readonly ConcurrentQueue<WriteWorkItem> WriteQueue = new();
+        public readonly AutoResetEvent DataReady = new(false);
 
-    private readonly ConcurrentQueue<WriteWorkItem> _writeQueue = new();
+        public string SessionDir { get; init; } = string.Empty;
+        public DateTime StartedUtc { get; init; }
+        public Thread? IoThread { get; set; }
+        public volatile bool AcceptingWrites = true;
+        public volatile bool HighWatermarkWarned;
+        public int QueuedCount;
+        public int FramesSinceFlush;
+        public int NextTrackIndex;
+        public long MasterFramesRecorded;
+        public long TotalDroppedFrames;
+        public int ConsecutiveDroppedFrames;
+    }
+
+    private readonly object _lifecycleSync = new();
     private readonly ConcurrentBag<byte[]> _bufferPool = new();
-    private readonly AutoResetEvent _dataReady = new(false);
 
-    private Thread? _ioThread;
-    private string? _sessionDir;
-    private DateTime _startedUtc;
-    private volatile bool _isRecording;
-    private int _queuedCount;
-    private int _framesSinceFlush;
-    private int _nextTrackIndex;
-    private long _masterFramesRecorded;
+    private volatile RecordingSession? _activeSession;
+    private volatile RecorderState _state = RecorderState.Stopped;
+    private string? _lastSessionDir;
 
     public event Action<string>? RecordingFaulted;
+    public event Action<string>? RecordingWarning;
 
-    public bool IsRecording => _isRecording;
-    public string? LastSessionDirectory => _sessionDir;
+    public RecorderState State => _state;
+    public bool IsRecording => _state == RecorderState.Recording;
+    public string? LastSessionDirectory => _lastSessionDir;
     public string? LastError { get; private set; }
+    public long CurrentDroppedFrames => _activeSession is { } s ? Interlocked.Read(ref s.TotalDroppedFrames) : 0;
+    public int CurrentQueueDepth => _activeSession is { } s ? Volatile.Read(ref s.QueuedCount) : 0;
+
+    public static string DefaultRecordingsBaseDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ConfAudioHub", "Recordings");
 
     public string DurationText =>
-        _isRecording ? (DateTime.UtcNow - _startedUtc).ToString(@"hh\:mm\:ss") : "00:00:00";
+        _state == RecorderState.Recording && _activeSession is { } s
+            ? (DateTime.UtcNow - s.StartedUtc).ToString(@"hh\:mm\:ss")
+            : "00:00:00";
+
+    public static List<string> FindIncompleteSessions(string? customBaseDir = null)
+    {
+        var result = new List<string>();
+        string baseDir = string.IsNullOrWhiteSpace(customBaseDir) ? DefaultRecordingsBaseDir : customBaseDir;
+        if (!Directory.Exists(baseDir)) return result;
+
+        try
+        {
+            foreach (var dir in Directory.EnumerateDirectories(baseDir, "Meeting_*").OrderByDescending(d => d).Take(20))
+            {
+                string manifestPath = Path.Combine(dir, "session_manifest.json");
+                if (!File.Exists(manifestPath)) continue;
+                try
+                {
+                    string txt = File.ReadAllText(manifestPath);
+                    if (txt.Contains("\"stoppedAtLocal\": \"in-progress\"", StringComparison.Ordinal))
+                        result.Add(dir);
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        return result;
+    }
 
     public string Start(IReadOnlyList<(string ChannelId, string Label)> activeChannels, string? customBaseDir = null)
     {
-        lock (_sync)
+        lock (_lifecycleSync)
         {
-            if (_isRecording && _sessionDir is not null)
-                return _sessionDir;
+            if (_state == RecorderState.Recording && _activeSession is not null)
+                return _activeSession.SessionDir;
+
+            if (_state == RecorderState.Stopping)
+                throw new InvalidOperationException("上一轮录音正在落盘收尾，请稍候几秒后再开始新录制。");
 
             string baseDir = string.IsNullOrWhiteSpace(customBaseDir)
-                ? Path.Combine(AppContext.BaseDirectory, "Recordings")
+                ? DefaultRecordingsBaseDir
                 : customBaseDir;
 
             EnsureSufficientDiskSpace(baseDir);
 
-            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-            _sessionDir = Path.Combine(baseDir, $"Meeting_{stamp}");
-            Directory.CreateDirectory(_sessionDir);
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+            string uniqueSuffix = Guid.NewGuid().ToString("N")[..4];
+            string sessionDir = Path.Combine(baseDir, $"Meeting_{stamp}_{uniqueSuffix}");
+            Directory.CreateDirectory(sessionDir);
 
-            _trackManifest.Clear();
-            _writers.Clear();
-            _vadTrackers.Clear();
-            _segments.Clear();
-            while (_writeQueue.TryDequeue(out var stale))
-                ReturnBuffer(stale.Buffer);
-            Interlocked.Exchange(ref _queuedCount, 0);
-            _framesSinceFlush = 0;
-            Interlocked.Exchange(ref _masterFramesRecorded, 0);
+            var session = new RecordingSession
+            {
+                SessionDir = sessionDir,
+                StartedUtc = DateTime.UtcNow
+            };
             LastError = null;
 
             var wavFormat = new WaveFormat(48000, 16, 1);
 
-            CreateTrack("__remote__", "00_远端会议.wav", "远端会议声音", wavFormat);
-            CreateTrack("__master__", "99_混音总轨.wav", "会议混音总轨", wavFormat);
-            _vadTrackers["__remote__"] = new VadTracker { ChannelId = "__remote__", Speaker = "远端参会人" };
+            CreateTrack(session, "__remote__", "00_远端会议.wav", "远端会议声音", wavFormat);
+            CreateTrack(session, "__fullmix__", "98_完整会议混音.wav", "完整会议混音（本地+远端）", wavFormat);
+            CreateTrack(session, "__master__", "99_本地上行混音.wav", "本地上行混音（送往会议软件）", wavFormat);
+            session.VadTrackers["__remote__"] = new VadTracker { ChannelId = "__remote__", Speaker = "远端参会人" };
 
             int idx = 1;
             foreach (var (chId, label) in activeChannels)
             {
                 string safe = SanitizeFileName(string.IsNullOrWhiteSpace(label) ? $"参会者{idx}" : label);
                 string fileName = $"{idx:00}_{safe}.wav";
-                CreateTrack(chId, fileName, label, wavFormat);
-                _vadTrackers[chId] = new VadTracker { ChannelId = chId, Speaker = label };
+                CreateTrack(session, chId, fileName, label, wavFormat);
+                session.VadTrackers[chId] = new VadTracker { ChannelId = chId, Speaker = label };
                 idx++;
             }
-            _nextTrackIndex = idx;
+            session.NextTrackIndex = idx;
 
-            _startedUtc = DateTime.UtcNow;
-            _isRecording = true;
+            _activeSession = session;
+            _lastSessionDir = sessionDir;
+            _state = RecorderState.Recording;
 
             // Crash-safe: persist initial manifest and empty timeline immediately on Start
-            PersistManifestLocked(stoppedAtLocal: null);
-            PersistSegmentsLocked();
+            PersistManifestLocked(session, stoppedAtLocal: null);
+            PersistSegmentsLocked(session);
 
-            _ioThread = new Thread(WriterLoop)
+            var ioThread = new Thread(() => WriterLoop(session))
             {
-                Name = "ConfAudioHub-RecorderIO",
+                Name = $"ConfAudioHub-RecorderIO-{uniqueSuffix}",
                 IsBackground = true,
                 Priority = ThreadPriority.BelowNormal
             };
-            _ioThread.Start();
+            session.IoThread = ioThread;
+            ioThread.Start();
 
-            return _sessionDir;
+            return sessionDir;
         }
     }
 
@@ -167,12 +234,11 @@ public sealed class MultitrackRecorder : IDisposable
         }
     }
 
-    private void CreateTrack(string key, string fileName, string speakerLabel, WaveFormat format)
+    private static void CreateTrack(RecordingSession session, string key, string fileName, string speakerLabel, WaveFormat format)
     {
-        if (_sessionDir is null) return;
-        string fullPath = Path.Combine(_sessionDir, fileName);
-        _writers[key] = new WaveFileWriter(fullPath, format);
-        _trackManifest.Add(new { key, file = fileName, speaker = speakerLabel });
+        string fullPath = Path.Combine(session.SessionDir, fileName);
+        session.Writers[key] = new WaveFileWriter(fullPath, format);
+        session.TrackManifest.Add(new { key, file = fileName, speaker = speakerLabel });
     }
 
     /// <summary>
@@ -181,21 +247,24 @@ public sealed class MultitrackRecorder : IDisposable
     /// </summary>
     public void EnsureTrack(string channelId, string label)
     {
-        if (!_isRecording || string.IsNullOrWhiteSpace(channelId)) return;
-        if (_writers.ContainsKey(channelId)) return;
+        var session = _activeSession;
+        if (session is null || _state != RecorderState.Recording || !session.AcceptingWrites || string.IsNullOrWhiteSpace(channelId))
+            return;
+        if (session.Writers.ContainsKey(channelId)) return;
 
-        lock (_sync)
+        lock (session.Sync)
         {
-            if (!_isRecording || _sessionDir is null || _writers.ContainsKey(channelId)) return;
+            if (_state != RecorderState.Recording || !session.AcceptingWrites || session.Writers.ContainsKey(channelId))
+                return;
             try
             {
-                int idx = _nextTrackIndex++;
+                int idx = session.NextTrackIndex++;
                 string safe = SanitizeFileName(string.IsNullOrWhiteSpace(label) ? $"参会者{idx}" : label);
                 string fileName = $"{idx:00}_{safe}.wav";
-                string fullPath = Path.Combine(_sessionDir, fileName);
+                string fullPath = Path.Combine(session.SessionDir, fileName);
                 var writer = new WaveFileWriter(fullPath, new WaveFormat(48000, 16, 1));
 
-                long framesToPad = Interlocked.Read(ref _masterFramesRecorded);
+                long framesToPad = Interlocked.Read(ref session.MasterFramesRecorded);
                 if (framesToPad > 0)
                 {
                     // 480 samples * 2 bytes = 960 bytes per 10ms frame
@@ -209,24 +278,30 @@ public sealed class MultitrackRecorder : IDisposable
                     }
                 }
 
-                _vadTrackers[channelId] = new VadTracker { ChannelId = channelId, Speaker = label };
-                _trackManifest.Add(new { key = channelId, file = fileName, speaker = label });
-                _writers[channelId] = writer;
-                PersistManifestLocked(stoppedAtLocal: null);
+                session.VadTrackers[channelId] = new VadTracker { ChannelId = channelId, Speaker = label };
+                session.TrackManifest.Add(new { key = channelId, file = fileName, speaker = label });
+                session.Writers[channelId] = writer;
+                PersistManifestLocked(session, stoppedAtLocal: null);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                string warn = $"动态新建录音轨「{label}」失败：{ex.Message}";
+                session.Warnings.Add($"{DateTime.Now:HH:mm:ss} {warn}");
+                try { RecordingWarning?.Invoke(warn); } catch { }
+            }
         }
     }
 
     public void UpdateVadState(string key, string speakerLabel, bool voiceActive)
     {
-        if (!_isRecording) return;
-        if (!_vadTrackers.TryGetValue(key, out var tracker)) return;
+        var session = _activeSession;
+        if (session is null || _state != RecorderState.Recording || !session.AcceptingWrites) return;
+        if (!session.VadTrackers.TryGetValue(key, out var tracker)) return;
 
-        long nowMs = Math.Max(0, (long)(DateTime.UtcNow - _startedUtc).TotalMilliseconds);
-        lock (_sync)
+        long nowMs = Math.Max(0, (long)(DateTime.UtcNow - session.StartedUtc).TotalMilliseconds);
+        lock (session.Sync)
         {
-            if (!_isRecording) return;
+            if (!session.AcceptingWrites) return;
             tracker.Speaker = speakerLabel;
 
             if (voiceActive)
@@ -240,29 +315,68 @@ public sealed class MultitrackRecorder : IDisposable
             }
             else if (tracker.IsSpeaking && (nowMs - tracker.LastVoiceMs) >= SilenceMergeMs)
             {
-                CloseTrackerSegment(tracker, tracker.LastVoiceMs);
+                CloseTrackerSegment(session, tracker, tracker.LastVoiceMs);
             }
         }
     }
 
-    private void CloseTrackerSegment(VadTracker tracker, long endMs)
+    private static void CloseTrackerSegment(RecordingSession session, VadTracker tracker, long endMs)
     {
         tracker.IsSpeaking = false;
         long dur = endMs - tracker.SegmentStartMs;
         if (dur >= 180)
         {
-            _segments.Add(new SpeechSegment(tracker.ChannelId, tracker.Speaker, tracker.SegmentStartMs, endMs, dur));
+            session.Segments.Add(new SpeechSegment(tracker.ChannelId, tracker.Speaker, tracker.SegmentStartMs, endMs, dur));
         }
     }
 
     /// <summary>
     /// Non-blocking enqueue from MixLoop (never stalls real-time audio on disk I/O).
+    /// Tracks queue high-watermark warnings and dropped frames instead of dropping silently.
     /// </summary>
     public void WriteTrackFrame(string key, ReadOnlySpan<float> monoFloatFrame)
     {
-        if (!_isRecording) return;
-        if (!_writers.ContainsKey(key)) return;
-        if (Volatile.Read(ref _queuedCount) >= MaxQueuedItems) return;
+        var session = _activeSession;
+        if (session is null || _state != RecorderState.Recording || !session.AcceptingWrites) return;
+        if (!session.Writers.ContainsKey(key)) return;
+
+        int depth = Volatile.Read(ref session.QueuedCount);
+        if (depth >= HighWatermarkItems && !session.HighWatermarkWarned)
+        {
+            session.HighWatermarkWarned = true;
+            string warn = $"录音磁盘写入积压（队列 {depth}/{MaxQueuedItems}），请检查磁盘负载。";
+            lock (session.Sync)
+                session.Warnings.Add($"{DateTime.Now:HH:mm:ss} {warn}");
+            try { RecordingWarning?.Invoke(warn); } catch { }
+        }
+
+        if (depth >= MaxQueuedItems)
+        {
+            long totalDrops = Interlocked.Increment(ref session.TotalDroppedFrames);
+            session.DroppedFramesByTrack.AddOrUpdate(key, 1, (_, prev) => prev + 1);
+            int consec = Interlocked.Increment(ref session.ConsecutiveDroppedFrames);
+
+            if (totalDrops == 1 || totalDrops % 50 == 0)
+            {
+                string warn = $"录音写盘队列已满，累计丢失 {totalDrops} 帧（通道 {key}）。";
+                lock (session.Sync)
+                    session.Warnings.Add($"{DateTime.Now:HH:mm:ss} {warn}");
+                try { RecordingWarning?.Invoke(warn); } catch { }
+            }
+
+            if (consec >= MaxConsecutiveDrops)
+            {
+                session.AcceptingWrites = false;
+                session.DataReady.Set();
+                string msg = $"磁盘持续跟不上录音写入（连续丢帧 {consec} 帧），已自动中止录制以防产生残缺录音（会议通话不受影响）。";
+                LastError = msg;
+                _state = RecorderState.Faulted;
+                try { RecordingFaulted?.Invoke(msg); } catch { }
+            }
+            return;
+        }
+
+        Interlocked.Exchange(ref session.ConsecutiveDroppedFrames, 0);
 
         int byteCount = monoFloatFrame.Length * 2;
         byte[] buf = RentBuffer(byteCount);
@@ -274,119 +388,145 @@ public sealed class MultitrackRecorder : IDisposable
         }
 
         if (key == "__master__")
-            Interlocked.Increment(ref _masterFramesRecorded);
+            Interlocked.Increment(ref session.MasterFramesRecorded);
 
-        _writeQueue.Enqueue(new WriteWorkItem { Key = key, Buffer = buf, ByteCount = byteCount });
-        Interlocked.Increment(ref _queuedCount);
-        _dataReady.Set();
+        session.WriteQueue.Enqueue(new WriteWorkItem { Key = key, Buffer = buf, ByteCount = byteCount });
+        Interlocked.Increment(ref session.QueuedCount);
+        session.DataReady.Set();
     }
 
-    private void WriterLoop()
+    private void WriterLoop(RecordingSession session)
     {
-        while (true)
+        bool faulted = false;
+        try
         {
-            bool drainedAny = false;
-            while (_writeQueue.TryDequeue(out var item))
+            while (true)
             {
-                Interlocked.Decrement(ref _queuedCount);
-                drainedAny = true;
-                try
+                bool drainedAny = false;
+                while (session.WriteQueue.TryDequeue(out var item))
                 {
-                    if (_writers.TryGetValue(item.Key, out var writer))
+                    Interlocked.Decrement(ref session.QueuedCount);
+                    drainedAny = true;
+                    try
                     {
-                        writer.Write(item.Buffer, 0, item.ByteCount);
-                        if (item.Key == "__master__" && ++_framesSinceFlush >= FlushIntervalFrames)
+                        if (session.Writers.TryGetValue(item.Key, out var writer))
                         {
-                            _framesSinceFlush = 0;
-                            foreach (var w in _writers.Values)
-                                w.Flush();
-                            lock (_sync)
-                                PersistSegmentsLocked();
+                            writer.Write(item.Buffer, 0, item.ByteCount);
+                            if (item.Key == "__master__" && ++session.FramesSinceFlush >= FlushIntervalFrames)
+                            {
+                                session.FramesSinceFlush = 0;
+                                foreach (var w in session.Writers.Values)
+                                    w.Flush();
+                                lock (session.Sync)
+                                    PersistSegmentsLocked(session);
+                            }
                         }
                     }
+                    catch (Exception ex)
+                    {
+                        faulted = true;
+                        session.AcceptingWrites = false;
+                        string msg = $"录音写盘失败已自动停止录制（不影响会议通话）：{ex.Message}";
+                        LastError = msg;
+                        lock (session.Sync)
+                            session.Warnings.Add($"{DateTime.Now:HH:mm:ss} {msg}");
+                        _state = RecorderState.Faulted;
+                        try { RecordingFaulted?.Invoke(msg); } catch { }
+                        return;
+                    }
+                    finally
+                    {
+                        ReturnBuffer(item.Buffer);
+                    }
                 }
-                catch (Exception ex)
-                {
-                    HandleIoFault(ex);
-                    ReturnBuffer(item.Buffer);
-                    return;
-                }
-                finally
-                {
-                    ReturnBuffer(item.Buffer);
-                }
+
+                if (!session.AcceptingWrites)
+                    break;
+
+                if (!drainedAny)
+                    session.DataReady.WaitOne(25);
             }
-
-            if (!_isRecording)
-                break;
-
-            if (!drainedAny)
-                _dataReady.WaitOne(25);
         }
-    }
-
-    private void HandleIoFault(Exception ex)
-    {
-        string msg = $"录音写盘失败已自动停止录制（不影响会议通话）：{ex.Message}";
-        LastError = msg;
-        _isRecording = false;
-
-        lock (_sync)
+        finally
         {
-            foreach (var writer in _writers.Values)
+            // Sole owner of WaveFileWriter disposal: eliminates any Stop() vs WriterLoop race
+            lock (session.Sync)
             {
-                try { writer.Dispose(); } catch { }
-            }
-            _writers.Clear();
-            while (_writeQueue.TryDequeue(out var stale))
-                ReturnBuffer(stale.Buffer);
-            Interlocked.Exchange(ref _queuedCount, 0);
-        }
+                long endMs = Math.Max(0, (long)(DateTime.UtcNow - session.StartedUtc).TotalMilliseconds);
+                foreach (var tracker in session.VadTrackers.Values)
+                {
+                    if (tracker.IsSpeaking)
+                        CloseTrackerSegment(session, tracker, endMs);
+                }
 
-        try { RecordingFaulted?.Invoke(msg); } catch { }
+                foreach (var writer in session.Writers.Values)
+                {
+                    try { writer.Flush(); writer.Dispose(); } catch { }
+                }
+                session.Writers.Clear();
+
+                while (session.WriteQueue.TryDequeue(out var stale))
+                    ReturnBuffer(stale.Buffer);
+                Interlocked.Exchange(ref session.QueuedCount, 0);
+
+                string stopStamp = faulted
+                    ? $"faulted@{DateTime.Now:yyyy-MM-dd HH:mm:ss}"
+                    : DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                PersistManifestLocked(session, stoppedAtLocal: stopStamp);
+                PersistSegmentsLocked(session);
+            }
+
+            session.DataReady.Dispose();
+
+            lock (_lifecycleSync)
+            {
+                if (ReferenceEquals(_activeSession, session))
+                {
+                    _activeSession = null;
+                    if (_state != RecorderState.Faulted)
+                        _state = RecorderState.Stopped;
+                }
+            }
+        }
     }
 
     public string? Stop()
     {
+        RecordingSession? session;
         Thread? threadToJoin;
-        lock (_sync)
+
+        lock (_lifecycleSync)
         {
-            if (!_isRecording && _ioThread is null) return _sessionDir;
-            _isRecording = false;
-            threadToJoin = _ioThread;
-            _ioThread = null;
+            session = _activeSession;
+            if (session is null)
+            {
+                if (_state == RecorderState.Faulted)
+                    _state = RecorderState.Stopped;
+                return _lastSessionDir;
+            }
+
+            _state = RecorderState.Stopping;
+            session.AcceptingWrites = false;
+            threadToJoin = session.IoThread;
         }
 
-        _dataReady.Set();
+        try { session.DataReady.Set(); } catch { }
+
         if (threadToJoin is not null && threadToJoin != Thread.CurrentThread)
         {
-            try { threadToJoin.Join(3000); } catch { }
+            bool exited = false;
+            try { exited = threadToJoin.Join(3000); } catch { }
+            if (!exited)
+            {
+                // Do NOT touch session.Writers while IO thread is still blocked on disk;
+                // IO thread's finally block will close them cleanly once disk unblocks.
+                string warn = "录音后台写盘线程收尾超时（磁盘繁忙），将在落盘完成后自动关闭文件。";
+                LastError = warn;
+                try { RecordingWarning?.Invoke(warn); } catch { }
+            }
         }
 
-        lock (_sync)
-        {
-            long endMs = Math.Max(0, (long)(DateTime.UtcNow - _startedUtc).TotalMilliseconds);
-            foreach (var tracker in _vadTrackers.Values)
-            {
-                if (tracker.IsSpeaking)
-                    CloseTrackerSegment(tracker, endMs);
-            }
-
-            foreach (var writer in _writers.Values)
-            {
-                try { writer.Flush(); writer.Dispose(); } catch { }
-            }
-            _writers.Clear();
-
-            while (_writeQueue.TryDequeue(out var stale))
-                ReturnBuffer(stale.Buffer);
-            Interlocked.Exchange(ref _queuedCount, 0);
-
-            PersistManifestLocked(stoppedAtLocal: DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-            PersistSegmentsLocked();
-
-            return _sessionDir;
-        }
+        return _lastSessionDir;
     }
 
     private byte[] RentBuffer(int minLength)
@@ -405,33 +545,34 @@ public sealed class MultitrackRecorder : IDisposable
             _bufferPool.Add(buf);
     }
 
-    private void PersistManifestLocked(string? stoppedAtLocal)
+    private static void PersistManifestLocked(RecordingSession session, string? stoppedAtLocal)
     {
-        if (_sessionDir is null) return;
         try
         {
             var manifest = new
             {
-                startedAtLocal = _startedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+                startedAtLocal = session.StartedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
                 stoppedAtLocal = stoppedAtLocal ?? "in-progress",
                 sampleRate = 48000,
                 channels = 1,
                 bitDepth = 16,
                 crashSafeFlushSeconds = 5,
-                tracks = _trackManifest
+                droppedFrames = Interlocked.Read(ref session.TotalDroppedFrames),
+                droppedFramesByTrack = session.DroppedFramesByTrack.ToDictionary(kv => kv.Key, kv => kv.Value),
+                recordingWarnings = session.Warnings.ToList(),
+                tracks = session.TrackManifest
             };
-            WriteJsonAtomic(Path.Combine(_sessionDir, "session_manifest.json"), manifest);
+            WriteJsonAtomic(Path.Combine(session.SessionDir, "session_manifest.json"), manifest);
         }
         catch { }
     }
 
-    private void PersistSegmentsLocked()
+    private static void PersistSegmentsLocked(RecordingSession session)
     {
-        if (_sessionDir is null) return;
         try
         {
-            var sortedSegments = _segments.OrderBy(s => s.StartMs).ToList();
-            WriteJsonAtomic(Path.Combine(_sessionDir, "speech_segments.json"), sortedSegments);
+            var sortedSegments = session.Segments.OrderBy(s => s.StartMs).ToList();
+            WriteJsonAtomic(Path.Combine(session.SessionDir, "speech_segments.json"), sortedSegments);
         }
         catch { }
     }
@@ -453,6 +594,5 @@ public sealed class MultitrackRecorder : IDisposable
     public void Dispose()
     {
         Stop();
-        _dataReady.Dispose();
     }
 }

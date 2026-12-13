@@ -110,7 +110,9 @@ public sealed class MicQualityAnalyzer
             if (v1 == v2)
                 return copy;
         }
-        return _published;
+        // Never return an unvalidated multi-field struct: under sustained write pressure,
+        // return a safe neutral snapshot rather than a potentially torn frame.
+        return CreateDefaultState();
     }
 
     /// <summary>
@@ -272,7 +274,8 @@ public sealed class MicQualityAnalyzer
             else
                 levelScore = Math.Clamp(1.0f - (rmsDb + 10.0f) / 10.0f, 0.2f, 1.0f) * 25.0f;
 
-            // - Cleanliness & stability: 0..30 pts minus clipping / jitter / echo penalties
+            // - Cleanliness & stability: 0..30 pts minus clipping / jitter / AEC error-energy proxy.
+            // EchoResidualRatio is errEnergy / micEnergy (not ERLE or a direct acoustic echo measurement).
             float cleanlinessScore = 30.0f;
             cleanlinessScore -= Math.Min(30.0f, clipRatio * 600.0f);
             if (hasRecentJitter) cleanlinessScore -= 15.0f;

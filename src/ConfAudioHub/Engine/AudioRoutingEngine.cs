@@ -13,7 +13,7 @@ using NAudio.Wave.SampleProviders;
 namespace ConfAudioHub.Engine;
 
 /// <summary>
-/// Full-featured real-time WASAPI audio routing engine (v0.4):
+/// Full-featured real-time WASAPI audio routing engine (v0.7.0-stage2):
 /// - Hot-plug IMMNotificationClient watcher + independent single-channel auto-reconnect
 /// - Lightweight pre-check mic preview mode (LED metering before starting meeting)
 /// - Headset pairing chime generator ("响一声" test tone)
@@ -235,6 +235,7 @@ public sealed class AudioRoutingEngine : IDisposable
 
                 var runtime = new ChannelRuntime(chCfg, cap, render);
                 runtime.Aec.DelayMs = chCfg.AcousticDelayMs;
+                _clockManager.RegisterChannel(chId);
                 _channels[chId] = runtime;
                 if (_recorder.IsRecording)
                     _recorder.EnsureTrack(chCfg.ChannelId, chCfg.Label);
@@ -493,6 +494,7 @@ public sealed class AudioRoutingEngine : IDisposable
 
                 var runtime = new ChannelRuntime(chCfg, cap, render);
                 runtime.Aec.DelayMs = chCfg.AcousticDelayMs;
+                _clockManager.RegisterChannel(chCfg.ChannelId);
                 _channels[chCfg.ChannelId] = runtime;
             }
 
@@ -641,33 +643,42 @@ public sealed class AudioRoutingEngine : IDisposable
                 string state = connected ? "在线" : (ch.IsReconnecting ? "重连中" : "已断开");
 
                 _clockManager.TryGetMetrics(ch.Config.ChannelId, out var clk);
+                var rawQ = ch.RawQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Raw");
+                var procQ = ch.ProcessedQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Processed");
                 chStats.Add(new ChannelTelemetry(
                     ch.Config.ChannelId,
                     ch.Config.Label,
-                    connected ? ch.Dsp.LastRmsDb : -90.0f,
+                    connected ? procQ.RmsDb : -90.0f,
                     ChannelDsp.LinearToDb(ch.LastDuganGain),
                     connected && ch.Dsp.VoiceActive,
                     connected,
                     state,
-                    cap?.NativeSampleRate ?? 0,
-                    cap?.RingBuffer.EstimatedLatencyMs ?? 0.0,
-                    cap?.RingBuffer.UnderrunCount ?? 0,
-                    cap?.RingBuffer.OverflowCount ?? 0,
-                    cap?.RingBuffer.HasRecentJitter ?? false,
-                    cap?.RingBuffer.CurrentResampleRatio ?? 1.0,
+                    clk.NativeSampleRate,
+                    clk.EstimatedLatencyMs,
+                    clk.UnderrunCount,
+                    clk.OverflowCount,
+                    clk.HasRecentJitter,
+                    clk.ResampleRatio,
                     ch.Config.ChannelId == primaryId,
                     ch.Config.Muted,
-                    ch.QualityAnalyzer.LastPeakDb,
-                    ch.QualityAnalyzer.LastVadProbability,
-                    ch.QualityAnalyzer.LastEstimatedSnrDb,
-                    ch.QualityAnalyzer.LastClippingRatio,
-                    ch.QualityAnalyzer.LastEchoResidualRatio,
-                    ch.QualityAnalyzer.LastQualityScore,
-                    clk.EstimatedDriftPpm,
-                    clk.IsClockAligned,
+                    procQ.PeakDb,
+                    procQ.VadProbability,
+                    procQ.EstimatedSnrDb,
+                    procQ.ClippingRatio,
+                    procQ.EchoResidualRatio,
+                    procQ.SignalHealthScore,
+                    procQ.SpeechQualityScore,
+                    procQ.HasValidSpeech,
+                    rawQ.RmsDb,
+                    rawQ.EstimatedSnrDb,
+                    rawQ.SpeechQualityScore,
+                    clk.BufferCorrectionPpm,
+                    clk.RealClockDriftPpm,
+                    clk.IsBufferStable,
+                    clk.BufferDiscontinuityEvents,
                     ch.Config.ZoneId,
                     ch.Config.MicRole.ToString(),
-                    ch.QualityAnalyzer.LastHealthStatus.ToString()
+                    procQ.HealthStatus.ToString()
                 ));
             }
         }
@@ -734,11 +745,15 @@ public sealed class AudioRoutingEngine : IDisposable
 
     public List<DeviceClockMetrics> GetClockMetricsSnapshot() => _clockManager.GetAllSnapshots();
 
-    public List<MicQualityMetrics> GetMicQualitySnapshots()
+    public List<ChannelQualitySnapshot> GetMicQualitySnapshots()
     {
-        var list = new List<MicQualityMetrics>(_channels.Count);
+        var list = new List<ChannelQualitySnapshot>(_channels.Count);
         foreach (var ch in _channels.Values)
-            list.Add(ch.QualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, ch.Config.Muted));
+        {
+            var raw = ch.RawQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Raw");
+            var proc = ch.ProcessedQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Processed");
+            list.Add(new ChannelQualitySnapshot(ch.Config.ChannelId, raw, proc));
+        }
         return list;
     }
 
@@ -824,6 +839,23 @@ public sealed class AudioRoutingEngine : IDisposable
                     cap!.RingBuffer.ReadResampled(ch.WorkFrame);
                 }
 
+                // Stage 2: lock-free telemetry update (buffer stability + pre-DSP Raw physical mic quality)
+                long discontinuities = cap?.RingBuffer.BufferDiscontinuityEvents ?? 0;
+                bool jitter = cap?.RingBuffer.HasRecentJitter ?? false;
+                if (cap is not null)
+                    _clockManager.UpdateFromRingBuffer(ch.Config.ChannelId, cap.NativeSampleRate, cap.RingBuffer, capAlive);
+
+                ch.RawQualityAnalyzer.AnalyzeFrame(
+                    ch.WorkFrame,
+                    isConnected: capAlive,
+                    isFaulted: cap?.IsFaulted ?? false,
+                    isMuted: ch.Config.Muted,
+                    externalVadHint: null,
+                    hasRecentJitter: jitter,
+                    bufferDiscontinuityEvents: discontinuities,
+                    echoResidualRatio: -1.0f
+                );
+
                 if (capAlive && !ch.Config.Muted)
                 {
                     if (_config.EnableSoftwareAec && softwareAecNeeded && ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone)
@@ -852,21 +884,17 @@ public sealed class AudioRoutingEngine : IDisposable
                     ch.Dsp.ResetMeter();
                 }
 
-                // Zero-GC Stage 2 quality & clock telemetry update (strictly in-memory, no locks/IO)
+                // Stage 2: post-AEC / post-DSP processed output quality (SeqLock atomic publish)
                 bool aecRan = capAlive && !ch.Config.Muted && _config.EnableSoftwareAec && softwareAecNeeded && ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone;
                 float echoRes = aecRan ? ch.Aec.LastEchoResidualRatio : -1.0f;
-                long drops = cap is not null ? (cap.RingBuffer.UnderrunCount + cap.RingBuffer.OverflowCount) : 0;
-                bool jitter = cap?.RingBuffer.HasRecentJitter ?? false;
-                if (cap is not null)
-                    _clockManager.UpdateFromRingBuffer(ch.Config.ChannelId, cap.NativeSampleRate, cap.RingBuffer, capAlive);
-                ch.QualityAnalyzer.AnalyzeFrame(
+                ch.ProcessedQualityAnalyzer.AnalyzeFrame(
                     ch.WorkFrame,
                     isConnected: capAlive,
                     isFaulted: cap?.IsFaulted ?? false,
                     isMuted: ch.Config.Muted,
-                    dspVoiceActive: ch.Dsp.VoiceActive,
+                    externalVadHint: ch.Dsp.VoiceActive,
                     hasRecentJitter: jitter,
-                    droppedFrames: drops,
+                    bufferDiscontinuityEvents: discontinuities,
                     echoResidualRatio: echoRes
                 );
 
@@ -1048,7 +1076,8 @@ public sealed class AudioRoutingEngine : IDisposable
         public OutputEndpointRuntime? Render { get; private set; }
         public ChannelDsp Dsp { get; } = new(MasterSampleRate);
         public AcousticEchoCanceller Aec { get; } = new(1920);
-        public MicQualityAnalyzer QualityAnalyzer { get; } = new();
+        public MicQualityAnalyzer RawQualityAnalyzer { get; } = new();
+        public MicQualityAnalyzer ProcessedQualityAnalyzer { get; } = new();
         public float[] WorkFrame { get; } = new float[FrameSamples];
         public float[] AecRefFrame { get; } = new float[FrameSamples];
         public float LastDuganGain { get; set; } = 1.0f;

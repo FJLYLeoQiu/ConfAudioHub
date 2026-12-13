@@ -1,4 +1,37 @@
+using System.Diagnostics;
+
 namespace ConfAudioHub.Models;
+
+/// <summary>
+/// Monotonic clock helper that anchors Stopwatch ticks to UTC once at process startup,
+/// allowing the 10ms real-time MixLoop to record low-overhead monotonic timestamps without
+/// calling DateTime.UtcNow, while readers reconstruct accurate measurement UTC timestamps.
+/// </summary>
+public static class MonotonicClock
+{
+    private static readonly DateTime AnchorUtc = DateTime.UtcNow;
+    private static readonly long AnchorTimestamp = Stopwatch.GetTimestamp();
+    private static readonly double TicksToSeconds = 1.0 / Stopwatch.Frequency;
+
+    public static long GetTimestamp() => Stopwatch.GetTimestamp();
+
+    public static DateTime ToUtc(long monotonicTimestampTicks)
+    {
+        if (monotonicTimestampTicks <= 0)
+            return DateTime.MinValue;
+
+        double deltaSeconds = (monotonicTimestampTicks - AnchorTimestamp) * TicksToSeconds;
+        return AnchorUtc.AddSeconds(deltaSeconds);
+    }
+
+    public static double ElapsedMs(long earlierTicks, long laterTicks)
+    {
+        if (earlierTicks <= 0 || laterTicks < earlierTicks)
+            return 0.0;
+
+        return (laterTicks - earlierTicks) * TicksToSeconds * 1000.0;
+    }
+}
 
 /// <summary>
 /// Semantic pickup role for a microphone in the conference room.
@@ -12,6 +45,7 @@ public enum MicRole
 
 /// <summary>
 /// Explicit operational health state of a capture device.
+/// Note: A muted healthy device remains Healthy (never Faulted).
 /// </summary>
 public enum DeviceHealthStatus
 {
@@ -43,39 +77,69 @@ public sealed class MicDeviceProfile
 }
 
 /// <summary>
-/// Real-time per-microphone acoustic quality snapshot computed from actual audio frames.
-/// Note: EstimatedSnrDb is derived from adaptive noise-floor tracking (not a lab reference SNR).
-/// EchoResidualRatio is -1 when software AEC is inactive or far-end is silent.
+/// Atomic single-frame per-microphone acoustic quality snapshot computed from actual audio frames.
+/// - Stage: "Raw" (pre-AEC/pre-DSP physical pickup) or "Processed" (post-AEC/post-DSP output).
+/// - SignalHealthScore (0..100): electrical/link health (connected, no clipping, no jitter).
+/// - SpeechQualityScore (0..100 or null): valid ONLY when HasValidSpeech is true; null (N/A) during silence/noise/mute.
+/// - BufferDiscontinuityEvents: ring-buffer underrun + overflow event count (NOT exact dropped sample/frame count).
+/// - EchoResidualRatio: -1 when software AEC is inactive, far-end is silent, or double-talk is active.
+/// - MeasuredAtUtc: reconstructed from the real-time monotonic timestamp captured during MixLoop analysis (NOT UI query time).
 /// </summary>
 public sealed record MicQualityMetrics(
     string ChannelId,
+    string Stage,
+    long FrameSequence,
     float RmsDb,
     float PeakDb,
     float VadProbability,
     float EstimatedSnrDb,
     float NoiseFloorDb,
     bool IsMuted,
+    bool HasValidSpeech,
     float ClippingRatio,
     float EchoResidualRatio,
-    long DroppedFrames,
+    long BufferDiscontinuityEvents,
     DeviceHealthStatus HealthStatus,
-    float QualityScore,
+    float SignalHealthScore,
+    float? SpeechQualityScore,
+    long MeasuredTimestampTicks,
     DateTime MeasuredAtUtc
 );
 
 /// <summary>
-/// Per-device clock alignment and drift telemetry derived from DriftCompensatingRingBuffer.
+/// Paired quality snapshot separating raw pre-DSP physical pickup quality from post-DSP output quality.
+/// </summary>
+public sealed record ChannelQualitySnapshot(
+    string ChannelId,
+    MicQualityMetrics RawMicQuality,
+    MicQualityMetrics ProcessedAudioQuality
+);
+
+/// <summary>
+/// Per-device buffer stability and monotonic clock-rate telemetry derived from DriftCompensatingRingBuffer.
+/// IMPORTANT:
+/// - BufferCorrectionPpm reflects PI buffer fill-level correction, NOT true hardware clock drift.
+/// - RealClockDriftPpm is computed ONLY after >= 5s of monotonic elapsed time and cumulative sample count;
+///   it is null when insufficient observation time exists (never fabricated).
+/// - IsBufferStable indicates single-device ring-buffer stability ONLY; it does NOT prove multi-device acoustic time alignment.
+/// - LastBufferWriteTimestampTicks is the host monotonic timestamp when PCM arrived at the ring buffer (NOT hardware capture time).
 /// </summary>
 public sealed record DeviceClockMetrics(
     string ChannelId,
+    long FrameSequence,
     int NativeSampleRate,
     double EstimatedLatencyMs,
     double TargetLatencyMs,
     double ResampleRatio,
-    double EstimatedDriftPpm,
+    double BufferCorrectionPpm,
+    double? RealClockDriftPpm,
     long UnderrunCount,
     long OverflowCount,
+    long BufferDiscontinuityEvents,
     bool HasRecentJitter,
-    bool IsClockAligned,
-    DateTime LastCaptureUtc
+    bool IsBufferStable,
+    long LastBufferWriteTimestampTicks,
+    double MsSinceLastBufferWrite,
+    long MeasuredTimestampTicks,
+    DateTime MeasuredAtUtc
 );

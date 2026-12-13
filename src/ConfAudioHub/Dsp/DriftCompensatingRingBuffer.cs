@@ -1,8 +1,12 @@
+using System.Diagnostics;
+
 namespace ConfAudioHub.Dsp;
 
 /// <summary>
 /// Thread-safe mono float32 ring buffer with PI-controlled fractional resampling (ASRC)
-/// and real-time health counters (underruns, overflows, estimated latency, and sustained jitter detection).
+/// and real-time health counters (underruns, overflows, estimated latency, monotonic arrival timestamps,
+/// and sustained jitter detection).
+/// Note: Uses a short internal lock (_sync) between WASAPI capture callbacks and MixLoop reads.
 /// v0.6.0: ignores initial 500ms WASAPI warmup and requires >= 3 jitter events in 5s to avoid false
 /// Bluetooth HFP burst alarms.
 /// </summary>
@@ -29,23 +33,41 @@ public sealed class DriftCompensatingRingBuffer
 
     private long _underrunCount;
     private long _overflowCount;
-    private DateTime _startedUtc = DateTime.UtcNow;
-    private DateTime _jitterWindowStartUtc = DateTime.MinValue;
-    private DateTime _lastJitterUtc = DateTime.MinValue;
+    private long _startedTimestampTicks = Stopwatch.GetTimestamp();
+    private long _jitterWindowStartTicks;
+    private long _lastJitterTicks;
     private int _jitterEventsInWindow;
 
-    private long _lastWriteUtcTicks;
+    // Monotonic host-arrival counters for long-term rate estimation (NOT hardware capture timestamps)
+    private long _firstWriteTimestampTicks;
+    private long _lastWriteTimestampTicks;
+    private long _firstWriteSampleCount;
+    private long _totalSamplesWritten;
 
+    public int SampleRate => _sampleRate;
     public double CurrentResampleRatio { get; private set; } = 1.0;
     public double FillRatio => (double)_count / _capacity;
     public double EstimatedLatencyMs => (_count * 1000.0) / _sampleRate;
     public double TargetLatencyMs => (_targetFillSamples * 1000.0) / _sampleRate;
-    public DateTime LastWriteUtc => new(Interlocked.Read(ref _lastWriteUtcTicks), DateTimeKind.Utc);
+    public long FirstWriteTimestampTicks => Interlocked.Read(ref _firstWriteTimestampTicks);
+    public long LastWriteTimestampTicks => Interlocked.Read(ref _lastWriteTimestampTicks);
+    public long TotalSamplesWritten => Interlocked.Read(ref _totalSamplesWritten);
+    public long SamplesSinceFirstWrite => Math.Max(0, Interlocked.Read(ref _totalSamplesWritten) - Interlocked.Read(ref _firstWriteSampleCount));
     public long UnderrunCount => Interlocked.Read(ref _underrunCount);
     public long OverflowCount => Interlocked.Read(ref _overflowCount);
-    public bool HasRecentJitter =>
-        _jitterEventsInWindow >= SustainedJitterThreshold &&
-        (DateTime.UtcNow - _lastJitterUtc).TotalSeconds < JitterWindowSeconds;
+    public long BufferDiscontinuityEvents => UnderrunCount + OverflowCount;
+
+    public bool HasRecentJitter
+    {
+        get
+        {
+            long last = Interlocked.Read(ref _lastJitterTicks);
+            if (last <= 0 || Volatile.Read(ref _jitterEventsInWindow) < SustainedJitterThreshold)
+                return false;
+            double elapsedSec = (Stopwatch.GetTimestamp() - last) / (double)Stopwatch.Frequency;
+            return elapsedSec < JitterWindowSeconds;
+        }
+    }
 
     public DriftCompensatingRingBuffer(int capacityPow2 = 16384, int targetFillSamples = 1920, int sampleRate = 48000)
     {
@@ -70,34 +92,48 @@ public sealed class DriftCompensatingRingBuffer
             _lastSample = 0;
             _integralError = 0;
             CurrentResampleRatio = 1.0;
-            _startedUtc = DateTime.UtcNow;
-            _jitterWindowStartUtc = DateTime.MinValue;
-            _lastJitterUtc = DateTime.MinValue;
-            _jitterEventsInWindow = 0;
+            _startedTimestampTicks = Stopwatch.GetTimestamp();
+            _jitterWindowStartTicks = 0;
+            Interlocked.Exchange(ref _lastJitterTicks, 0);
+            Volatile.Write(ref _jitterEventsInWindow, 0);
+            Interlocked.Exchange(ref _firstWriteTimestampTicks, 0);
+            Interlocked.Exchange(ref _lastWriteTimestampTicks, 0);
+            Interlocked.Exchange(ref _firstWriteSampleCount, 0);
+            Interlocked.Exchange(ref _totalSamplesWritten, 0);
         }
     }
 
     private void RecordJitterEvent()
     {
-        var now = DateTime.UtcNow;
-        if ((now - _startedUtc).TotalSeconds < WarmupGraceSeconds)
+        long now = Stopwatch.GetTimestamp();
+        double invFreq = 1.0 / Stopwatch.Frequency;
+        if ((now - _startedTimestampTicks) * invFreq < WarmupGraceSeconds)
             return;
 
-        if ((now - _jitterWindowStartUtc).TotalSeconds >= JitterWindowSeconds)
+        if (_jitterWindowStartTicks == 0 || (now - _jitterWindowStartTicks) * invFreq >= JitterWindowSeconds)
         {
-            _jitterWindowStartUtc = now;
-            _jitterEventsInWindow = 1;
+            _jitterWindowStartTicks = now;
+            Volatile.Write(ref _jitterEventsInWindow, 1);
         }
         else
         {
-            _jitterEventsInWindow++;
+            Volatile.Write(ref _jitterEventsInWindow, Volatile.Read(ref _jitterEventsInWindow) + 1);
         }
-        _lastJitterUtc = now;
+        Interlocked.Exchange(ref _lastJitterTicks, now);
     }
 
     public void Write(ReadOnlySpan<float> samples)
     {
-        Interlocked.Exchange(ref _lastWriteUtcTicks, DateTime.UtcNow.Ticks);
+        if (samples.Length == 0) return;
+
+        long nowTicks = Stopwatch.GetTimestamp();
+        if (Interlocked.CompareExchange(ref _firstWriteTimestampTicks, nowTicks, 0) == 0)
+        {
+            Interlocked.Exchange(ref _firstWriteSampleCount, samples.Length);
+        }
+        Interlocked.Exchange(ref _lastWriteTimestampTicks, nowTicks);
+        Interlocked.Add(ref _totalSamplesWritten, samples.Length);
+
         lock (_sync)
         {
             bool overflowed = false;

@@ -1,17 +1,27 @@
 # Changelog — ConfAudioHub 完整版本修订清单
 
+## [v0.7.0-stage2.1] - 2026-12-13（V0.7.x 阶段二外部代码审查修正）
+- **P1-01 设备时钟与缓冲指标语义修正**：
+  - 将 `DeviceClockManager` 中源自环形缓冲 PI 控制的比率明确命名为 `BufferCorrectionPpm`，与基于单调时钟（`Stopwatch`）+ 累计样本计数、仅在持续观测 `>= 5s` 后才计算的 `RealClockDriftPpm`（`double?`，数据不足时为 `null`，绝不伪造）严格区分。
+  - 将 `IsClockAligned` 更名为 `IsBufferStable`，明确仅代表单设备环形缓冲稳定性，不代表多设备声学时间对齐。
+- **P1-02 遥测快照并发一致性修复**：
+  - 在 `MicQualityAnalyzer` 与 `DeviceClockManager` 中引入单写多读无锁 **SeqLock 版本序列快照机制**，UI 每次读取均原子获取同一 10ms 帧周期的完整一致指标，零大锁、零撕裂读。
+- **P1-03 静音/无语音状态评分重构**：
+  - 将原单一 `QualityScore` 拆分为 `SignalHealthScore`（0–100，链路与电气健康度）和 `SpeechQualityScore`（`float?`，仅当 `HasValidSpeech == true` 时有效，静音/环境底噪/主动静音时为 `null` / N/A，消除虚假 30 分基础分）。
+  - 主动静音的健康设备保持 `DeviceHealthStatus.Healthy`，绝不误判为故障。
+- **P1-04 原始拾音质量与 DSP 后输出质量分离**：
+  - `AudioRoutingEngine` 每通道维护 `RawQualityAnalyzer`（AEC/DSP 前，不受 AGC 影响）与 `ProcessedQualityAnalyzer`（AEC/DSP 后），`GetMicQualitySnapshots()` 返回配对的 `ChannelQualitySnapshot(RawMicQuality, ProcessedAudioQuality)`。
+- **P1-05 丢帧指标命名修正**：
+  - 将 `UnderrunCount + OverflowCount` 更名为 `BufferDiscontinuityEvents`（缓冲异常事件次数），不再冒充精确丢失样本/帧数。
+- **P2 工程细节修正**：
+  - 实时路径全面改用 `Stopwatch` 单调时间戳（`MonotonicClock`），移除 `LastCaptureUtc` 误导命名改为 `LastBufferWriteTimestampTicks` / `MsSinceLastBufferWrite`；`DeviceClockManager.RegisterChannel()` 在通道初始化时预注册，消除 `MixLoop` 首帧分配；`MeasuredAtUtc` 由实时测量单调时间戳反推，而非 UI 查询时间；文档如实说明 `DriftCompensatingRingBuffer` 内部仍存在短同步锁。
+- **测试扩充至 22 项**：新增静音与主动静音、低音量语音、高噪声环境、`RawMicQuality` vs `ProcessedAudioQuality` 区分、SeqLock 并发快照一致性、`BufferCorrectionPpm` vs `RealClockDriftPpm` 语义、`BufferDiscontinuityEvents` 统计 7 项单元测试。
+
 ## [v0.7.0-stage2] - 2026-12-13（V0.7.x 专项升级 · 阶段二：多麦克风质量评估与设备时钟监控）
 - **新增声学质量与多设备时钟核心模块（零 GC 实时观测，不改动既有混音主链路）**：
-  - 新增 `Models/MicProfileModels.cs`：定义 `MicRole`（`Host`/`Table`/`Auxiliary`）、`DeviceHealthStatus`（`Healthy`/`Degraded`/`Disconnected`/`Faulted`）、`MicDeviceProfile`、`MicQualityMetrics`、`DeviceClockMetrics`。
-  - 新增 `Dsp/MicQualityAnalyzer.cs`：每通道 10ms 帧零堆分配实时计算真实 `RmsDb`、`PeakDb`、自适应底噪与 `EstimatedSnrDb`、平滑 `VadProbability`、`ClippingRatio`（`|x| >= 0.99`）、`EchoResidualRatio`（无 AEC/无远端或双讲时返回 `-1`，绝不伪造指标）及确定性 0–100 `QualityScore`。
-  - 新增 `Engine/DeviceClockManager.cs`：基于 `DriftCompensatingRingBuffer` 实时汇总各设备 `NativeSampleRate`、`EstimatedLatencyMs`、`TargetLatencyMs`、`ResampleRatio`、平滑 `EstimatedDriftPpm`、`UnderrunCount`/`OverflowCount`、`HasRecentJitter`、`LastCaptureUtc` 及 `IsClockAligned` 同步判定。
-- **既有引擎与模型向后兼容扩展**：
-  - `DriftCompensatingRingBuffer` 暴露 `TargetLatencyMs` 与无锁 `LastWriteUtc`；`AcousticEchoCanceller` 暴露真实 `LastEchoResidualRatio` 与 `LastDoubleTalkDetected`。
-  - `InputChannelConfig` 向后兼容新增 `ZoneId`/`ZoneName`/`MicRole`/`Priority`/`LayoutX`/`LayoutY`；`EngineConfig` 新增 `EnableSmartPickup` 总开关（默认 `false`，保持 100% 经典 v0.6.1 Dugan 路径）；`ChannelTelemetry` 尾部可选追加 11 项质量与时钟遥测字段。
-  - `AudioRoutingEngine` 在 `MixLoop` 中以零分配、无锁、无 I/O 方式更新质量与时钟状态，并暴露 `GetClockMetricsSnapshot()`、`GetMicQualitySnapshots()`、`GetMicProfilesSnapshot()`。
-- **测试与工程文档**：
-  - 单元测试扩充至 15 项（新增 `MicQualityAnalyzer` SNR/削波/评分、AEC 回声残余比收敛、`DeviceClockManager` 漂移与失步判定、v0.6.1 配置向后兼容反序列化 4 项测试）。
-  - 修复 `AcousticEchoCanceller_FourChannelSimdBenchmarkWithinRealTimeBudget` 仅预热 1 帧导致 .NET 8 Tier-1 JIT 未触发、在共享 CI 虚拟机上偶发耗时 213ms (>200ms) 的基准测试缺陷，改为预热 35 帧后复位再计时。
+  - 新增 `Models/MicProfileModels.cs`、`Dsp/MicQualityAnalyzer.cs`、`Engine/DeviceClockManager.cs`。
+  - `InputChannelConfig` 向后兼容新增区域/角色/优先级/平面坐标字段；`EngineConfig` 新增 `EnableSmartPickup` 总开关（默认 `false`）。
+  - 修复 `AcousticEchoCanceller_FourChannelSimdBenchmarkWithinRealTimeBudget` 仅预热 1 帧导致 Tier-1 JIT 未触发的问题（改为 35 帧预热 + 复位）。
   - 新增 `docs/V0.7_ITERATION_LOG.md` 记录 V0.7.x 各阶段完整架构审校、修改清单、风险与待真机验证项。
 
 ## [v0.6.1] - 2026-12-13

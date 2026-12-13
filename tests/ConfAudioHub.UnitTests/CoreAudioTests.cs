@@ -392,20 +392,276 @@ public sealed class CoreAudioTests
             clipped.AnalyzeFrame(distorted, true, false, false, true, true, 5, 0.8f);
         }
 
-        Assert.True(clean.LastEstimatedSnrDb > 20f, $"Clean speech should have high estimated SNR (got {clean.LastEstimatedSnrDb})");
-        Assert.Equal(0f, clean.LastClippingRatio);
-        Assert.True(clean.LastVadProbability > 0.7f);
-        Assert.Equal(DeviceHealthStatus.Healthy, clean.LastHealthStatus);
+        var cleanSnap = clean.CreateSnapshot("ch1", "Processed");
+        var clippedSnap = clipped.CreateSnapshot("ch2", "Processed");
 
-        Assert.True(clipped.LastClippingRatio > 0.3f, $"Clipped frame should report high clipping ratio (got {clipped.LastClippingRatio})");
-        Assert.Equal(DeviceHealthStatus.Degraded, clipped.LastHealthStatus);
-        Assert.True(clean.LastQualityScore > clipped.LastQualityScore + 15f,
-            $"Clean mic ({clean.LastQualityScore}) should significantly outscore clipped/jittery mic ({clipped.LastQualityScore})");
+        Assert.True(cleanSnap.EstimatedSnrDb > 20f, $"Clean speech should have high estimated SNR (got {cleanSnap.EstimatedSnrDb})");
+        Assert.Equal(0f, cleanSnap.ClippingRatio);
+        Assert.True(cleanSnap.VadProbability > 0.7f);
+        Assert.True(cleanSnap.HasValidSpeech);
+        Assert.NotNull(cleanSnap.SpeechQualityScore);
+        Assert.Equal(DeviceHealthStatus.Healthy, cleanSnap.HealthStatus);
+        Assert.Equal(100f, cleanSnap.SignalHealthScore);
 
-        // Muted or disconnected mic must score 0
+        Assert.True(clippedSnap.ClippingRatio > 0.3f, $"Clipped frame should report high clipping ratio (got {clippedSnap.ClippingRatio})");
+        Assert.Equal(DeviceHealthStatus.Degraded, clippedSnap.HealthStatus);
+        Assert.True(clippedSnap.SignalHealthScore < 50f);
+        Assert.NotNull(clippedSnap.SpeechQualityScore);
+        Assert.True(cleanSnap.SpeechQualityScore!.Value > clippedSnap.SpeechQualityScore!.Value + 15f,
+            $"Clean mic ({cleanSnap.SpeechQualityScore}) should significantly outscore clipped/jittery mic ({clippedSnap.SpeechQualityScore})");
+
+        // Disconnected / faulted mic must report Faulted, 0 SignalHealthScore, and null SpeechQualityScore
         clean.AnalyzeFrame(speech, false, true, false, false, false, 0, -1f);
-        Assert.Equal(DeviceHealthStatus.Faulted, clean.LastHealthStatus);
-        Assert.Equal(0f, clean.LastQualityScore);
+        var faultedSnap = clean.CreateSnapshot("ch1", "Processed");
+        Assert.Equal(DeviceHealthStatus.Faulted, faultedSnap.HealthStatus);
+        Assert.Equal(0f, faultedSnap.SignalHealthScore);
+        Assert.False(faultedSnap.HasValidSpeech);
+        Assert.Null(faultedSnap.SpeechQualityScore);
+    }
+
+    [Fact]
+    public void MicQualityAnalyzer_SilenceAndMutedDeviceHaveHealthySignalAndNullSpeechScore()
+    {
+        var analyzer = new MicQualityAnalyzer();
+        var silence = new float[480];
+
+        // 1. Continuous digital silence (connected, unmuted)
+        for (int f = 0; f < 20; f++)
+            analyzer.AnalyzeFrame(silence, isConnected: true, isFaulted: false, isMuted: false, externalVadHint: false, hasRecentJitter: false, bufferDiscontinuityEvents: 0, echoResidualRatio: -1f);
+
+        var silentSnap = analyzer.CreateSnapshot("mic-silent", "Raw");
+        Assert.Equal(DeviceHealthStatus.Healthy, silentSnap.HealthStatus);
+        Assert.Equal(100f, silentSnap.SignalHealthScore);
+        Assert.False(silentSnap.HasValidSpeech);
+        Assert.Null(silentSnap.SpeechQualityScore); // Must NOT get a fake 30-point speech score
+
+        // 2. Actively muted healthy device: must NOT be misclassified as Faulted
+        var speech = new float[480];
+        for (int i = 0; i < 480; i++) speech[i] = 0.2f * MathF.Sin(2f * MathF.PI * 440f * i / 48000f);
+        analyzer.AnalyzeFrame(speech, isConnected: true, isFaulted: false, isMuted: true, externalVadHint: false, hasRecentJitter: false, bufferDiscontinuityEvents: 0, echoResidualRatio: -1f);
+
+        var mutedSnap = analyzer.CreateSnapshot("mic-silent", "Raw");
+        Assert.Equal(DeviceHealthStatus.Healthy, mutedSnap.HealthStatus);
+        Assert.Equal(100f, mutedSnap.SignalHealthScore);
+        Assert.True(mutedSnap.IsMuted);
+        Assert.False(mutedSnap.HasValidSpeech);
+        Assert.Null(mutedSnap.SpeechQualityScore);
+    }
+
+    [Fact]
+    public void MicQualityAnalyzer_LowVolumeSpeechScoresLowerThanNormalSpeech()
+    {
+        var lowMic = new MicQualityAnalyzer();
+        var normalMic = new MicQualityAnalyzer();
+        var quietFloor = new float[480];
+        var lowSpeech = new float[480];
+        var normalSpeech = new float[480];
+
+        var rng = new Random(101);
+        for (int i = 0; i < 480; i++)
+        {
+            quietFloor[i] = (float)(rng.NextDouble() * 0.001 - 0.0005); // ~ -71 dBFS
+            lowSpeech[i] = 0.015f * MathF.Sin(2f * MathF.PI * 500f * i / 48000f);    // ~ -39.5 dBFS (low volume)
+            normalSpeech[i] = 0.20f * MathF.Sin(2f * MathF.PI * 500f * i / 48000f);  // ~ -17.0 dBFS (optimal)
+        }
+
+        for (int f = 0; f < 15; f++)
+        {
+            lowMic.AnalyzeFrame(quietFloor, true, false, false, null, false, 0, -1f);
+            normalMic.AnalyzeFrame(quietFloor, true, false, false, null, false, 0, -1f);
+        }
+
+        for (int f = 0; f < 15; f++)
+        {
+            lowMic.AnalyzeFrame(lowSpeech, true, false, false, null, false, 0, -1f);
+            normalMic.AnalyzeFrame(normalSpeech, true, false, false, null, false, 0, -1f);
+        }
+
+        var lowSnap = lowMic.CreateSnapshot("low", "Raw");
+        var normalSnap = normalMic.CreateSnapshot("normal", "Raw");
+
+        Assert.True(lowSnap.HasValidSpeech);
+        Assert.True(normalSnap.HasValidSpeech);
+        Assert.NotNull(lowSnap.SpeechQualityScore);
+        Assert.NotNull(normalSnap.SpeechQualityScore);
+        Assert.True(normalSnap.SpeechQualityScore!.Value > lowSnap.SpeechQualityScore!.Value + 5f,
+            $"Normal speech ({normalSnap.SpeechQualityScore}) should score higher than low-volume speech ({lowSnap.SpeechQualityScore})");
+    }
+
+    [Fact]
+    public void MicQualityAnalyzer_HighAmbientNoiseDoesNotProduceFakeHighSpeechScore()
+    {
+        var noisyMic = new MicQualityAnalyzer();
+        var cleanMic = new MicQualityAnalyzer();
+        var highNoise = new float[480];
+        var lowNoise = new float[480];
+        var speechInNoise = new float[480];
+        var cleanSpeech = new float[480];
+
+        var rng = new Random(202);
+        for (int i = 0; i < 480; i++)
+        {
+            highNoise[i] = (float)(rng.NextDouble() * 0.14 - 0.07);  // ~ -28 dBFS loud HVAC/fan noise
+            lowNoise[i] = (float)(rng.NextDouble() * 0.002 - 0.001); // ~ -65 dBFS quiet room
+            float voice = 0.12f * MathF.Sin(2f * MathF.PI * 600f * i / 48000f);
+            speechInNoise[i] = Math.Clamp(highNoise[i] + voice, -1f, 1f);
+            cleanSpeech[i] = Math.Clamp(lowNoise[i] + voice, -1f, 1f);
+        }
+
+        // Adapt both to their ambient room noise floors (stationary noise only, no speech)
+        for (int f = 0; f < 160; f++)
+        {
+            noisyMic.AnalyzeFrame(highNoise, true, false, false, false, false, 0, -1f);
+            cleanMic.AnalyzeFrame(lowNoise, true, false, false, false, false, 0, -1f);
+        }
+
+        var noiseOnlySnap = noisyMic.CreateSnapshot("noisy", "Processed");
+        Assert.False(noiseOnlySnap.HasValidSpeech);
+        Assert.Null(noiseOnlySnap.SpeechQualityScore);
+
+        // Now add the same speech signal to both
+        for (int f = 0; f < 15; f++)
+        {
+            noisyMic.AnalyzeFrame(speechInNoise, true, false, false, true, false, 0, -1f);
+            cleanMic.AnalyzeFrame(cleanSpeech, true, false, false, true, false, 0, -1f);
+        }
+
+        var noisySpeechSnap = noisyMic.CreateSnapshot("noisy", "Processed");
+        var cleanSpeechSnap = cleanMic.CreateSnapshot("clean", "Processed");
+
+        Assert.True(cleanSpeechSnap.HasValidSpeech && cleanSpeechSnap.SpeechQualityScore.HasValue);
+        Assert.True(noisySpeechSnap.EstimatedSnrDb < cleanSpeechSnap.EstimatedSnrDb - 15f);
+        if (noisySpeechSnap.SpeechQualityScore.HasValue)
+        {
+            Assert.True(cleanSpeechSnap.SpeechQualityScore!.Value > noisySpeechSnap.SpeechQualityScore.Value + 15f,
+                $"Clean speech ({cleanSpeechSnap.SpeechQualityScore}) should clearly outscore noisy speech ({noisySpeechSnap.SpeechQualityScore})");
+        }
+    }
+
+    [Fact]
+    public void MicQualityAnalyzer_RawVsProcessedSeparatesPhysicalPickupFromAgcBoost()
+    {
+        using var dsp = new ChannelDsp(48000);
+        var rawAnalyzer = new MicQualityAnalyzer();
+        var procAnalyzer = new MicQualityAnalyzer();
+        var frame = new float[480];
+        var quietNoise = new float[480];
+        var rng = new Random(303);
+        for (int i = 0; i < 480; i++) quietNoise[i] = (float)(rng.NextDouble() * 0.001 - 0.0005);
+
+        for (int f = 0; f < 10; f++)
+        {
+            rawAnalyzer.AnalyzeFrame(quietNoise, true, false, false, null, false, 0, -1f);
+            procAnalyzer.AnalyzeFrame(quietNoise, true, false, false, false, false, 0, -1f);
+        }
+
+        // Weak physical pickup (~ -36 dBFS) that ChannelDsp AGC will boost significantly
+        for (int f = 0; f < 40; f++)
+        {
+            for (int i = 0; i < 480; i++)
+                frame[i] = 0.022f * MathF.Sin(2f * MathF.PI * 500f * (f * 480 + i) / 48000f);
+
+            // 1. Pre-DSP raw physical pickup analysis
+            rawAnalyzer.AnalyzeFrame(frame, true, false, false, null, false, 0, -1f);
+
+            // 2. Run ChannelDsp with AGC enabled
+            dsp.ProcessInPlace(frame, inputGainDb: 0f, gateThresholdDb: -50f, enableHighPass: false, enableAgc: true, enableDenoiser: false);
+
+            // 3. Post-DSP output analysis
+            procAnalyzer.AnalyzeFrame(frame, true, false, false, dsp.VoiceActive, false, 0, -1f);
+        }
+
+        var rawSnap = rawAnalyzer.CreateSnapshot("mic1", "Raw");
+        var procSnap = procAnalyzer.CreateSnapshot("mic1", "Processed");
+
+        Assert.Equal("Raw", rawSnap.Stage);
+        Assert.Equal("Processed", procSnap.Stage);
+        Assert.True(rawSnap.RmsDb < -30f, $"RawMicQuality must reflect weak physical pickup (got {rawSnap.RmsDb} dBFS)");
+        Assert.True(procSnap.RmsDb > rawSnap.RmsDb + 6f, $"ProcessedAudioQuality must reflect AGC-boosted output (raw={rawSnap.RmsDb}, proc={procSnap.RmsDb})");
+    }
+
+    [Fact]
+    public void TelemetrySnapshots_ConcurrentSeqLockReadsAreConsistentAndTimestampStable()
+    {
+        var quality = new MicQualityAnalyzer();
+        var clockMgr = new DeviceClockManager();
+        clockMgr.RegisterChannel("ch1");
+
+        var frameA = new float[480];
+        var frameB = new float[480];
+        Array.Fill(frameA, 0.15f);
+        Array.Fill(frameB, 0.0f);
+
+        using var cts = new CancellationTokenSource();
+        Exception? readerError = null;
+        int readsCompleted = 0;
+
+        var writerTask = Task.Run(() =>
+        {
+            for (int i = 1; i <= 4000 && !cts.IsCancellationRequested; i++)
+            {
+                bool active = (i % 2) == 0;
+                quality.AnalyzeFrame(active ? frameA : frameB, true, false, false, active, false, i, -1f);
+                clockMgr.UpdateObservation(
+                    "ch1", 48000, 48000,
+                    estimatedLatencyMs: active ? 40.0 : 90.0,
+                    targetLatencyMs: 40.0,
+                    resampleRatio: 1.0,
+                    underrunCount: i,
+                    overflowCount: 0,
+                    hasRecentJitter: false,
+                    isConnected: true,
+                    samplesSinceFirstWrite: i * 480L,
+                    observedElapsedSeconds: 1.0,
+                    lastBufferWriteTimestampTicks: MonotonicClock.GetTimestamp(),
+                    measuredTimestampTicks: MonotonicClock.GetTimestamp());
+            }
+        });
+
+        var readerTask = Task.Run(() =>
+        {
+            try
+            {
+                long prevQualitySeq = 0;
+                long prevClockSeq = 0;
+                while (!writerTask.IsCompleted)
+                {
+                    var q = quality.CreateSnapshot("ch1", "Processed");
+                    Assert.True(q.FrameSequence >= prevQualitySeq);
+                    prevQualitySeq = q.FrameSequence;
+                    // Invariant: BufferDiscontinuityEvents == FrameSequence for every atomic frame written above
+                    if (q.FrameSequence > 0)
+                        Assert.Equal(q.FrameSequence, q.BufferDiscontinuityEvents);
+                    if (!q.HasValidSpeech)
+                        Assert.Null(q.SpeechQualityScore);
+
+                    if (clockMgr.TryGetMetrics("ch1", out var c) && c.FrameSequence > 0)
+                    {
+                        Assert.True(c.FrameSequence >= prevClockSeq);
+                        prevClockSeq = c.FrameSequence;
+                        Assert.Equal(c.FrameSequence, c.UnderrunCount);
+                        Assert.Equal(c.UnderrunCount + c.OverflowCount, c.BufferDiscontinuityEvents);
+                    }
+                    readsCompleted++;
+                }
+            }
+            catch (Exception ex)
+            {
+                readerError = ex;
+                cts.Cancel();
+            }
+        });
+
+        Task.WaitAll(writerTask, readerTask);
+        Assert.Null(readerError);
+        Assert.True(readsCompleted > 50);
+
+        // Verify MeasuredAtUtc reflects measurement time, NOT UI query time
+        var snap1 = quality.CreateSnapshot("ch1", "Processed");
+        Thread.Sleep(25);
+        var snap2 = quality.CreateSnapshot("ch1", "Processed");
+        Assert.Equal(snap1.MeasuredTimestampTicks, snap2.MeasuredTimestampTicks);
+        Assert.Equal(snap1.MeasuredAtUtc, snap2.MeasuredAtUtc);
     }
 
     [Fact]
@@ -440,35 +696,119 @@ public sealed class CoreAudioTests
     }
 
     [Fact]
-    public void DeviceClockManager_TracksDriftPpmAndFlagsUnalignedClock()
+    public void DeviceClockManager_SeparatesBufferCorrectionPpmFromRealClockDriftPpm()
     {
         var clockMgr = new DeviceClockManager();
+        clockMgr.RegisterChannel("mic1");
+        long nowTs = MonotonicClock.GetTimestamp();
+
+        // 1. Short observation (< 5s): RealClockDriftPpm MUST be null (never fabricated), even when BufferCorrectionPpm != 0
+        clockMgr.UpdateObservation(
+            "mic1", nativeSampleRate: 48000, nominalBufferSampleRate: 48000,
+            estimatedLatencyMs: 42.0, targetLatencyMs: 40.0, resampleRatio: 1.0003,
+            underrunCount: 0, overflowCount: 0, hasRecentJitter: false, isConnected: true,
+            samplesSinceFirstWrite: 48000 * 2, observedElapsedSeconds: 2.0,
+            lastBufferWriteTimestampTicks: nowTs, measuredTimestampTicks: nowTs);
+
+        Assert.True(clockMgr.TryGetMetrics("mic1", out var shortObs));
+        Assert.True(shortObs.BufferCorrectionPpm > 0.0);
+        Assert.Null(shortObs.RealClockDriftPpm);
+        Assert.True(shortObs.IsBufferStable);
+
+        // 2. Long observation (>= 5s) with +500ppm monotonic arrival rate (48024 Hz over 10s = 480240 samples)
+        //    while resampleRatio is 1.0000 -> RealClockDriftPpm must accurately report ~ +500ppm independently
+        clockMgr.UpdateObservation(
+            "mic1", nativeSampleRate: 48000, nominalBufferSampleRate: 48000,
+            estimatedLatencyMs: 40.0, targetLatencyMs: 40.0, resampleRatio: 1.0,
+            underrunCount: 0, overflowCount: 0, hasRecentJitter: false, isConnected: true,
+            samplesSinceFirstWrite: 480240, observedElapsedSeconds: 10.0,
+            lastBufferWriteTimestampTicks: nowTs, measuredTimestampTicks: nowTs);
+
+        Assert.True(clockMgr.TryGetMetrics("mic1", out var longObs));
+        Assert.NotNull(longObs.RealClockDriftPpm);
+        Assert.InRange(longObs.RealClockDriftPpm!.Value, 495.0, 505.0);
+        Assert.True(longObs.IsBufferStable);
+
+        // 3. Large buffer latency deviation -> IsBufferStable must flip false
+        clockMgr.UpdateObservation(
+            "mic1", nativeSampleRate: 48000, nominalBufferSampleRate: 48000,
+            estimatedLatencyMs: 120.0, targetLatencyMs: 40.0, resampleRatio: 1.004,
+            underrunCount: 0, overflowCount: 0, hasRecentJitter: false, isConnected: true,
+            samplesSinceFirstWrite: 480240, observedElapsedSeconds: 10.0,
+            lastBufferWriteTimestampTicks: nowTs, measuredTimestampTicks: nowTs);
+
+        Assert.True(clockMgr.TryGetMetrics("mic1", out var unstable));
+        Assert.False(unstable.IsBufferStable);
+    }
+
+    [Fact]
+    public void RingBufferAndTelemetry_CountsBufferDiscontinuityEventsAccurately()
+    {
+        var rb = new DriftCompensatingRingBuffer(capacityPow2: 1024, targetFillSamples: 480, sampleRate: 48000);
+        var clockMgr = new DeviceClockManager();
+        clockMgr.RegisterChannel("mic-disc");
+        var analyzer = new MicQualityAnalyzer();
+
+        var chunk = new float[480];
+        var outBuf = new float[480];
+
+        // Trigger 1 overflow event (write 3 * 480 = 1440 > 1024 capacity)
+        rb.Write(chunk);
+        rb.Write(chunk);
+        rb.Write(chunk);
+        Assert.True(rb.OverflowCount >= 1);
+
+        // Drain buffer until underrun occurs
+        for (int i = 0; i < 6; i++)
+            rb.ReadResampled(outBuf);
+        Assert.True(rb.UnderrunCount >= 1);
+
+        long expectedEvents = rb.UnderrunCount + rb.OverflowCount;
+        Assert.Equal(expectedEvents, rb.BufferDiscontinuityEvents);
+
+        clockMgr.UpdateFromRingBuffer("mic-disc", 48000, rb, isConnected: true);
+        analyzer.AnalyzeFrame(outBuf, true, false, false, false, rb.HasRecentJitter, rb.BufferDiscontinuityEvents, -1f);
+
+        Assert.True(clockMgr.TryGetMetrics("mic-disc", out var clk));
+        var qual = analyzer.CreateSnapshot("mic-disc", "Raw");
+        Assert.Equal(expectedEvents, clk.BufferDiscontinuityEvents);
+        Assert.Equal(expectedEvents, qual.BufferDiscontinuityEvents);
+    }
+
+    [Fact]
+    public void DeviceClockManager_TracksBufferStabilityAndPreRegistration()
+    {
+        var clockMgr = new DeviceClockManager();
+        clockMgr.RegisterChannel("mic1");
         var rb = new DriftCompensatingRingBuffer(capacityPow2: 16384, targetFillSamples: 1920, sampleRate: 48000);
         var frame = new float[480];
         var outBuf = new float[480];
 
-        // Fill near target (4 frames = 1920 samples = 40ms) -> should be aligned
+        // Fill near target (4 frames = 1920 samples = 40ms) -> buffer should be stable, RealClockDriftPpm null (< 5s)
         for (int i = 0; i < 4; i++) rb.Write(frame);
         rb.ReadResampled(outBuf);
         clockMgr.UpdateFromRingBuffer("mic1", 48000, rb, isConnected: true);
 
-        Assert.True(clockMgr.TryGetMetrics("mic1", out var aligned));
-        Assert.True(aligned.IsClockAligned);
-        Assert.Equal(48000, aligned.NativeSampleRate);
-        Assert.NotEqual(DateTime.MinValue, aligned.LastCaptureUtc);
+        Assert.True(clockMgr.TryGetMetrics("mic1", out var stable));
+        Assert.True(stable.IsBufferStable);
+        Assert.Null(stable.RealClockDriftPpm);
+        Assert.Equal(48000, stable.NativeSampleRate);
+        Assert.True(stable.LastBufferWriteTimestampTicks > 0);
+        Assert.NotEqual(DateTime.MinValue, stable.MeasuredAtUtc);
 
-        // Overfill buffer far beyond target (+100ms latency error) -> should flag unaligned
+        // Overfill buffer far beyond target (+100ms latency error) -> should flag unstable
         for (int i = 0; i < 16; i++) rb.Write(frame);
         rb.ReadResampled(outBuf);
         clockMgr.UpdateFromRingBuffer("mic1", 48000, rb, isConnected: true);
 
-        Assert.True(clockMgr.TryGetMetrics("mic1", out var unaligned));
-        Assert.False(unaligned.IsClockAligned);
+        Assert.True(clockMgr.TryGetMetrics("mic1", out var unstable));
+        Assert.False(unstable.IsBufferStable);
 
-        // Disconnected channel -> must report unaligned
+        // Disconnected channel -> must report unstable and null real drift
         clockMgr.UpdateFromRingBuffer("mic1", 48000, rb, isConnected: false);
         Assert.True(clockMgr.TryGetMetrics("mic1", out var disc));
-        Assert.False(disc.IsClockAligned);
+        Assert.False(disc.IsBufferStable);
+        Assert.Null(disc.RealClockDriftPpm);
     }
 
     [Fact]

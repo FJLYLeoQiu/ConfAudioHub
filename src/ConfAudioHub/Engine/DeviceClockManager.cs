@@ -7,7 +7,8 @@ namespace ConfAudioHub.Engine;
 
 /// <summary>
 /// Monitors per-device ring-buffer stability (BufferCorrectionPpm, IsBufferStable, discontinuity events)
-/// and long-term monotonic host-arrival sample-rate drift (RealClockDriftPpm, computed ONLY after >= 5s).
+/// and long-term monotonic host-arrival sample-rate deviation (computed ONLY after >= 5s;
+/// this is not a direct measurement of the microphone hardware clock oscillator).
 /// IMPORTANT:
 /// - IsBufferStable monitors single-device ring-buffer health ONLY; it does NOT claim multi-device acoustic sync.
 /// - Pre-register channels via RegisterChannel() during initialization so MixLoop performs zero allocations.
@@ -27,8 +28,8 @@ public sealed class DeviceClockManager
         public double TargetLatencyMs;
         public double ResampleRatio;
         public double BufferCorrectionPpm;
-        public double RealClockDriftPpmValue;
-        public bool HasRealClockDriftPpm;
+        public double HostArrivalRateDeviationPpmValue;
+        public bool HasHostArrivalRateDeviation;
         public long UnderrunCount;
         public long OverflowCount;
         public long BufferDiscontinuityEvents;
@@ -75,7 +76,8 @@ public sealed class DeviceClockManager
                 if (v1 == v2)
                     return copy;
             }
-            return _published;
+            // A failed validation must never leak a possibly torn multi-field struct.
+            return default;
         }
     }
 
@@ -106,11 +108,13 @@ public sealed class DeviceClockManager
     public void UpdateFromRingBuffer(string channelId, int nativeSampleRate, DriftCompensatingRingBuffer ringBuffer, bool isConnected)
     {
         long nowTicks = Stopwatch.GetTimestamp();
-        long firstTs = ringBuffer.FirstWriteTimestampTicks;
-        long lastTs = ringBuffer.LastWriteTimestampTicks;
-        double observedSec = (firstTs > 0 && lastTs > firstTs)
+        bool hasArrivalSnapshot = ringBuffer.TryGetArrivalRateSnapshot(
+            out long firstTs, out long lastTs, out long samplesSinceFirstWrite);
+        double observedSec = hasArrivalSnapshot && firstTs > 0 && lastTs > firstTs
             ? (lastTs - firstTs) / (double)Stopwatch.Frequency
             : 0.0;
+        if (!hasArrivalSnapshot)
+            samplesSinceFirstWrite = 0;
 
         UpdateObservation(
             channelId,
@@ -123,7 +127,7 @@ public sealed class DeviceClockManager
             overflowCount: ringBuffer.OverflowCount,
             hasRecentJitter: ringBuffer.HasRecentJitter,
             isConnected: isConnected,
-            samplesSinceFirstWrite: ringBuffer.SamplesSinceFirstWrite,
+            samplesSinceFirstWrite: samplesSinceFirstWrite,
             observedElapsedSeconds: observedSec,
             lastBufferWriteTimestampTicks: lastTs,
             measuredTimestampTicks: nowTicks
@@ -150,8 +154,10 @@ public sealed class DeviceClockManager
         long lastBufferWriteTimestampTicks,
         long measuredTimestampTicks)
     {
+        // State is registered during channel setup. Never allocate/recreate it on MixLoop:
+        // a concurrent channel removal may make this update intentionally become a no-op.
         if (!_states.TryGetValue(channelId, out var state))
-            state = _states.GetOrAdd(channelId, static _ => new ChannelClockState());
+            return;
 
         long nextSeq = ++state.FrameSeq;
         long discontinuities = underrunCount + overflowCount;
@@ -166,8 +172,8 @@ public sealed class DeviceClockManager
                 TargetLatencyMs = targetLatencyMs,
                 ResampleRatio = 1.0,
                 BufferCorrectionPpm = 0.0,
-                RealClockDriftPpmValue = 0.0,
-                HasRealClockDriftPpm = false,
+                HostArrivalRateDeviationPpmValue = 0.0,
+                HasHostArrivalRateDeviation = false,
                 UnderrunCount = underrunCount,
                 OverflowCount = overflowCount,
                 BufferDiscontinuityEvents = discontinuities,
@@ -182,16 +188,16 @@ public sealed class DeviceClockManager
         double instantBufferPpm = (resampleRatio - 1.0) * 1_000_000.0;
         state.SmoothedBufferCorrectionPpm += (instantBufferPpm - state.SmoothedBufferCorrectionPpm) * 0.08;
 
-        // RealClockDriftPpm is ONLY computed when we have >= 5s of monotonic elapsed time and positive sample count.
-        // Otherwise it stays null (never fabricated from buffer fill error).
+        // This is host-arrival rate deviation at the RingBuffer write boundary, not hardware oscillator drift.
+        // It includes upstream resampling and host scheduling effects and is computed only after >= 5s.
         bool hasRealDrift = false;
-        double realDriftPpm = 0.0;
+        double hostArrivalRateDeviationPpm = 0.0;
         if (observedElapsedSeconds >= MinObservationSecondsForRealDrift &&
             samplesSinceFirstWrite > 0 &&
             nominalBufferSampleRate > 0)
         {
             double measuredRateHz = samplesSinceFirstWrite / observedElapsedSeconds;
-            realDriftPpm = ((measuredRateHz - nominalBufferSampleRate) / nominalBufferSampleRate) * 1_000_000.0;
+            hostArrivalRateDeviationPpm = ((measuredRateHz - nominalBufferSampleRate) / nominalBufferSampleRate) * 1_000_000.0;
             hasRealDrift = true;
         }
 
@@ -209,8 +215,8 @@ public sealed class DeviceClockManager
             TargetLatencyMs = targetLatencyMs,
             ResampleRatio = resampleRatio,
             BufferCorrectionPpm = state.SmoothedBufferCorrectionPpm,
-            RealClockDriftPpmValue = realDriftPpm,
-            HasRealClockDriftPpm = hasRealDrift,
+            HostArrivalRateDeviationPpmValue = hostArrivalRateDeviationPpm,
+            HasHostArrivalRateDeviation = hasRealDrift,
             UnderrunCount = underrunCount,
             OverflowCount = overflowCount,
             BufferDiscontinuityEvents = discontinuities,
@@ -257,7 +263,7 @@ public sealed class DeviceClockManager
             s.TargetLatencyMs,
             s.ResampleRatio,
             s.BufferCorrectionPpm,
-            s.HasRealClockDriftPpm ? s.RealClockDriftPpmValue : null,
+            s.HasHostArrivalRateDeviation ? s.HostArrivalRateDeviationPpmValue : null,
             s.UnderrunCount,
             s.OverflowCount,
             s.BufferDiscontinuityEvents,

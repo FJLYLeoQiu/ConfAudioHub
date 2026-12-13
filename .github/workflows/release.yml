@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: '发布版本号（如 v0.6.0）'
+        description: '发布版本号（如 v0.6.1）'
         required: true
-        default: 'v0.6.0'
+        default: 'v0.6.1'
 
 permissions:
   contents: write

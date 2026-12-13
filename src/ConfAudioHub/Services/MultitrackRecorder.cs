@@ -62,6 +62,8 @@ public sealed class MultitrackRecorder : IDisposable
     private volatile bool _isRecording;
     private int _queuedCount;
     private int _framesSinceFlush;
+    private int _nextTrackIndex;
+    private long _masterFramesRecorded;
 
     public event Action<string>? RecordingFaulted;
 
@@ -97,6 +99,7 @@ public sealed class MultitrackRecorder : IDisposable
                 ReturnBuffer(stale.Buffer);
             Interlocked.Exchange(ref _queuedCount, 0);
             _framesSinceFlush = 0;
+            Interlocked.Exchange(ref _masterFramesRecorded, 0);
             LastError = null;
 
             var wavFormat = new WaveFormat(48000, 16, 1);
@@ -114,6 +117,7 @@ public sealed class MultitrackRecorder : IDisposable
                 _vadTrackers[chId] = new VadTracker { ChannelId = chId, Speaker = label };
                 idx++;
             }
+            _nextTrackIndex = idx;
 
             _startedUtc = DateTime.UtcNow;
             _isRecording = true;
@@ -164,6 +168,49 @@ public sealed class MultitrackRecorder : IDisposable
         string fullPath = Path.Combine(_sessionDir, fileName);
         _writers[key] = new WaveFileWriter(fullPath, format);
         _trackManifest.Add(new { key, file = fileName, speaker = speakerLabel });
+    }
+
+    /// <summary>
+    /// Dynamically adds a newly connected channel mid-recording and pads leading silence
+    /// to match the master timeline so all WAV tracks remain sample-aligned.
+    /// </summary>
+    public void EnsureTrack(string channelId, string label)
+    {
+        if (!_isRecording || string.IsNullOrWhiteSpace(channelId)) return;
+        if (_writers.ContainsKey(channelId)) return;
+
+        lock (_sync)
+        {
+            if (!_isRecording || _sessionDir is null || _writers.ContainsKey(channelId)) return;
+            try
+            {
+                int idx = _nextTrackIndex++;
+                string safe = SanitizeFileName(string.IsNullOrWhiteSpace(label) ? $"参会者{idx}" : label);
+                string fileName = $"{idx:00}_{safe}.wav";
+                string fullPath = Path.Combine(_sessionDir, fileName);
+                var writer = new WaveFileWriter(fullPath, new WaveFormat(48000, 16, 1));
+
+                long framesToPad = Interlocked.Read(ref _masterFramesRecorded);
+                if (framesToPad > 0)
+                {
+                    // 480 samples * 2 bytes = 960 bytes per 10ms frame
+                    long totalSilentBytes = framesToPad * 960L;
+                    byte[] zeroChunk = new byte[9600]; // 100ms chunk
+                    while (totalSilentBytes > 0)
+                    {
+                        int toWrite = (int)Math.Min(zeroChunk.Length, totalSilentBytes);
+                        writer.Write(zeroChunk, 0, toWrite);
+                        totalSilentBytes -= toWrite;
+                    }
+                }
+
+                _vadTrackers[channelId] = new VadTracker { ChannelId = channelId, Speaker = label };
+                _trackManifest.Add(new { key = channelId, file = fileName, speaker = label });
+                _writers[channelId] = writer;
+                PersistManifestLocked(stoppedAtLocal: null);
+            }
+            catch { }
+        }
     }
 
     public void UpdateVadState(string key, string speakerLabel, bool voiceActive)
@@ -220,6 +267,9 @@ public sealed class MultitrackRecorder : IDisposable
             buf[i * 2] = (byte)(pcm & 0xFF);
             buf[i * 2 + 1] = (byte)((pcm >> 8) & 0xFF);
         }
+
+        if (key == "__master__")
+            Interlocked.Increment(ref _masterFramesRecorded);
 
         _writeQueue.Enqueue(new WriteWorkItem { Key = key, Buffer = buf, ByteCount = byteCount });
         Interlocked.Increment(ref _queuedCount);

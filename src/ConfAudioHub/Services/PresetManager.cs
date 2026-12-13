@@ -5,7 +5,8 @@ using ConfAudioHub.Models;
 namespace ConfAudioHub.Services;
 
 /// <summary>
-/// Persists and manages named conference room presets (e.g. "3人蓝牙快会", "大会议室Line-In") in presets.json.
+/// Persists and manages named conference room presets in %AppData%\ConfAudioHub\presets.json
+/// with atomic temp-file swap and automatic migration from legacy app-directory presets.json.
 /// </summary>
 public sealed class PresetManager
 {
@@ -15,16 +16,29 @@ public sealed class PresetManager
         WriteIndented = true
     };
 
-    private readonly string _presetsPath = Path.Combine(AppContext.BaseDirectory, "presets.json");
+    private readonly string _presetsPath;
+    private readonly string _legacyPresetsPath = Path.Combine(AppContext.BaseDirectory, "presets.json");
+
+    public PresetManager()
+    {
+        string appDataDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "ConfAudioHub");
+        try { Directory.CreateDirectory(appDataDir); } catch { }
+        _presetsPath = Path.Combine(appDataDir, "presets.json");
+    }
 
     public List<PresetEntry> LoadAll()
     {
-        if (!File.Exists(_presetsPath))
+        string pathToRead = File.Exists(_presetsPath)
+            ? _presetsPath
+            : (File.Exists(_legacyPresetsPath) ? _legacyPresetsPath : string.Empty);
+        if (string.IsNullOrEmpty(pathToRead))
             return new List<PresetEntry>();
 
         try
         {
-            return JsonSerializer.Deserialize<List<PresetEntry>>(File.ReadAllText(_presetsPath), JsonOpts)
+            return JsonSerializer.Deserialize<List<PresetEntry>>(File.ReadAllText(pathToRead), JsonOpts)
                 ?? new List<PresetEntry>();
         }
         catch
@@ -45,13 +59,26 @@ public sealed class PresetManager
         else
             list.Add(new PresetEntry { Name = name, Config = clone });
 
-        File.WriteAllText(_presetsPath, JsonSerializer.Serialize(list, JsonOpts));
+        WriteAtomic(list);
     }
 
     public void DeletePreset(string name)
     {
         var list = LoadAll();
         list.RemoveAll(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        File.WriteAllText(_presetsPath, JsonSerializer.Serialize(list, JsonOpts));
+        WriteAtomic(list);
+    }
+
+    private void WriteAtomic(List<PresetEntry> list)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(_presetsPath);
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+            string tmp = _presetsPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(list, JsonOpts));
+            File.Move(tmp, _presetsPath, overwrite: true);
+        }
+        catch { }
     }
 }

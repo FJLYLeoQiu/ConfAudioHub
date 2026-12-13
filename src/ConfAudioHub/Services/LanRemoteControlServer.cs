@@ -22,6 +22,7 @@ public sealed class LanRemoteControlServer : IDisposable
     private string _sessionToken = string.Empty;
 
     public bool IsRunning { get; private set; }
+    public bool IsLocalhostOnly { get; private set; }
     public string DisplayUrl { get; private set; } = string.Empty;
     public string SessionToken => _sessionToken;
 
@@ -42,12 +43,14 @@ public sealed class LanRemoteControlServer : IDisposable
         {
             if (!TryStartListener($"http://localhost:{port}/"))
                 return false;
+            IsLocalhostOnly = true;
             DisplayUrl = $"http://localhost:{port}/?token={_sessionToken}";
         }
         else
         {
-            string lanIp = GetLocalLanIpv4() ?? "localhost";
-            DisplayUrl = $"http://{lanIp}:{port}/?token={_sessionToken}";
+            string? lanIp = GetLocalLanIpv4();
+            IsLocalhostOnly = string.IsNullOrWhiteSpace(lanIp);
+            DisplayUrl = $"http://{(lanIp ?? "localhost")}:{port}/?token={_sessionToken}";
         }
 
         IsRunning = true;
@@ -74,6 +77,7 @@ public sealed class LanRemoteControlServer : IDisposable
     public void Stop()
     {
         IsRunning = false;
+        IsLocalhostOnly = false;
         _sessionToken = string.Empty;
         try { _cts?.Cancel(); } catch { }
         try { _listener?.Stop(); _listener?.Close(); } catch { }

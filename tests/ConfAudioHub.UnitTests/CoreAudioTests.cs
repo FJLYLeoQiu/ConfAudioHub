@@ -158,4 +158,42 @@ public sealed class CoreAudioTests
                 Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public void MultitrackRecorder_DynamicTrackMidSessionPadsSilenceToStayAligned()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "ConfAudioHub_Tests_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            using var recorder = new MultitrackRecorder();
+            string sessionDir = recorder.Start(new[] { ("ch1", "先接入") }, customBaseDir: tempRoot);
+
+            var frame = new float[480];
+            Array.Fill(frame, 0.1f);
+            for (int i = 0; i < 20; i++)
+            {
+                recorder.WriteTrackFrame("ch1", frame);
+                recorder.WriteTrackFrame("__master__", frame);
+            }
+
+            // Add a second channel mid-recording; it should pad 20 frames (20 * 960 = 19200 bytes) of silence
+            recorder.EnsureTrack("ch2", "中途接入");
+            for (int i = 0; i < 10; i++)
+            {
+                recorder.WriteTrackFrame("ch1", frame);
+                recorder.WriteTrackFrame("ch2", frame);
+                recorder.WriteTrackFrame("__master__", frame);
+            }
+
+            recorder.Stop();
+            long ch1Len = new FileInfo(Path.Combine(sessionDir, "01_先接入.wav")).Length;
+            long ch2Len = new FileInfo(Path.Combine(sessionDir, "02_中途接入.wav")).Length;
+            Assert.Equal(ch1Len, ch2Len);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+                Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

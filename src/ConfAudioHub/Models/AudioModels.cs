@@ -109,5 +109,8 @@ public sealed record EngineTelemetry(
     float RemoteDuckingGainDb,
     List<ChannelTelemetry> Channels,
     bool IsPrivateDiscussion = false,
-    string? BridgeHealthWarning = null
+    string? BridgeHealthWarning = null,
+    string RecorderState = "Stopped",
+    int RecordingQueueDepth = 0,
+    long RecordingDroppedFrames = 0
 );

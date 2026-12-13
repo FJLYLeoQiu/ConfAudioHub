@@ -110,9 +110,12 @@ public sealed class MicQualityAnalyzer
             if (v1 == v2)
                 return copy;
         }
-        // Never return an unvalidated multi-field struct: under sustained write pressure,
-        // return a safe neutral snapshot rather than a potentially torn frame.
-        return CreateDefaultState();
+        // Never return an unvalidated multi-field struct. Mark the safe fallback degraded/N/A
+        // so a UI cannot mistake a read-contention fallback for a healthy live microphone.
+        SnapshotState unavailable = CreateDefaultState();
+        unavailable.HealthStatus = DeviceHealthStatus.Degraded;
+        unavailable.SignalHealthScore = 0.0f;
+        return unavailable;
     }
 
     /// <summary>

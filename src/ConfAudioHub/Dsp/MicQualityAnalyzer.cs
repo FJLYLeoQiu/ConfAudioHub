@@ -110,7 +110,9 @@ public sealed class MicQualityAnalyzer
             if (v1 == v2)
                 return copy;
         }
-        return _published;
+        // Never expose an unvalidated multi-field struct. FrameSequence == 0 marks
+        // this known-consistent baseline as temporarily unavailable under read contention.
+        return CreateDefaultState();
     }
 
     /// <summary>

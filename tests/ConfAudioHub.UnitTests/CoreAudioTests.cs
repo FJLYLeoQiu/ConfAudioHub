@@ -344,8 +344,10 @@ public sealed class CoreAudioTests
             mic[i] = far[i] * 0.4f;
         }
 
-        // Warmup JIT
-        aecs[0].ProcessInPlace(mic, far);
+        // Warmup Tier-1 JIT (35 calls triggers .NET 8 Tiered Compilation SIMD promotion before timing)
+        for (int w = 0; w < 35; w++)
+            aecs[0].ProcessInPlace(mic, far);
+        aecs[0].Reset();
 
         // Process 20 frames (200ms of 4-channel real-time audio)
         var sw = Stopwatch.StartNew();

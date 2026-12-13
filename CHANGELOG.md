@@ -1,5 +1,19 @@
 # Changelog — ConfAudioHub 完整版本修订清单
 
+## [v0.7.0-stage2] - 2026-12-13（V0.7.x 专项升级 · 阶段二：多麦克风质量评估与设备时钟监控）
+- **新增声学质量与多设备时钟核心模块（零 GC 实时观测，不改动既有混音主链路）**：
+  - 新增 `Models/MicProfileModels.cs`：定义 `MicRole`（`Host`/`Table`/`Auxiliary`）、`DeviceHealthStatus`（`Healthy`/`Degraded`/`Disconnected`/`Faulted`）、`MicDeviceProfile`、`MicQualityMetrics`、`DeviceClockMetrics`。
+  - 新增 `Dsp/MicQualityAnalyzer.cs`：每通道 10ms 帧零堆分配实时计算真实 `RmsDb`、`PeakDb`、自适应底噪与 `EstimatedSnrDb`、平滑 `VadProbability`、`ClippingRatio`（`|x| >= 0.99`）、`EchoResidualRatio`（无 AEC/无远端或双讲时返回 `-1`，绝不伪造指标）及确定性 0–100 `QualityScore`。
+  - 新增 `Engine/DeviceClockManager.cs`：基于 `DriftCompensatingRingBuffer` 实时汇总各设备 `NativeSampleRate`、`EstimatedLatencyMs`、`TargetLatencyMs`、`ResampleRatio`、平滑 `EstimatedDriftPpm`、`UnderrunCount`/`OverflowCount`、`HasRecentJitter`、`LastCaptureUtc` 及 `IsClockAligned` 同步判定。
+- **既有引擎与模型向后兼容扩展**：
+  - `DriftCompensatingRingBuffer` 暴露 `TargetLatencyMs` 与无锁 `LastWriteUtc`；`AcousticEchoCanceller` 暴露真实 `LastEchoResidualRatio` 与 `LastDoubleTalkDetected`。
+  - `InputChannelConfig` 向后兼容新增 `ZoneId`/`ZoneName`/`MicRole`/`Priority`/`LayoutX`/`LayoutY`；`EngineConfig` 新增 `EnableSmartPickup` 总开关（默认 `false`，保持 100% 经典 v0.6.1 Dugan 路径）；`ChannelTelemetry` 尾部可选追加 11 项质量与时钟遥测字段。
+  - `AudioRoutingEngine` 在 `MixLoop` 中以零分配、无锁、无 I/O 方式更新质量与时钟状态，并暴露 `GetClockMetricsSnapshot()`、`GetMicQualitySnapshots()`、`GetMicProfilesSnapshot()`。
+- **测试与工程文档**：
+  - 单元测试扩充至 15 项（新增 `MicQualityAnalyzer` SNR/削波/评分、AEC 回声残余比收敛、`DeviceClockManager` 漂移与失步判定、v0.6.1 配置向后兼容反序列化 4 项测试）。
+  - 修复 `AcousticEchoCanceller_FourChannelSimdBenchmarkWithinRealTimeBudget` 仅预热 1 帧导致 .NET 8 Tier-1 JIT 未触发、在共享 CI 虚拟机上偶发耗时 213ms (>200ms) 的基准测试缺陷，改为预热 35 帧后复位再计时。
+  - 新增 `docs/V0.7_ITERATION_LOG.md` 记录 V0.7.x 各阶段完整架构审校、修改清单、风险与待真机验证项。
+
 ## [v0.6.1] - 2026-12-13
 - **P1-A 录音实时线程零阻塞与崩溃修复**：
   - `MultitrackRecorder` 引入明确状态机（`Stopped` / `Recording` / `Stopping` / `Faulted`）与每会话独立 `RecordingSession`，由 `WriterLoop` 独占 `WaveFileWriter` 释放权，消除 `Stop()` 超时竞态。

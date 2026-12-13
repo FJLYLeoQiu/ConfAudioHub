@@ -99,6 +99,7 @@ public partial class MainWindow : Window
 
         _engine.RecordingFaulted += err => Dispatcher.BeginInvoke(() =>
         {
+            RecordBtn.IsEnabled = true;
             RecordBtn.Content = "⏺ 开始分轨录制";
             RecordBtn.Background = RecordIdleBg;
             RecordingStatusText.Text = "⚠ 录制已异常中止（通话不受影响）";
@@ -147,7 +148,12 @@ public partial class MainWindow : Window
         var incompleteRecs = MultitrackRecorder.FindIncompleteSessions();
         if (incompleteRecs.Count > 0)
         {
-            FooterStatusText.Text = $"检测到 {incompleteRecs.Count} 份上次异常中断的录音会话（已自动保留已写盘的 WAV 分轨，可点击录音目录查看）。";
+            int repairedFiles = 0;
+            foreach (var dir in incompleteRecs)
+                repairedFiles += MultitrackRecorder.RepairIncompleteSession(dir);
+            FooterStatusText.Text = repairedFiles > 0
+                ? $"检测到 {incompleteRecs.Count} 份上次异常中断的录音会话，已自动修复 {repairedFiles} 个未封口 WAV 文件头，可点击录音目录查看。"
+                : $"检测到 {incompleteRecs.Count} 份上次异常中断的录音会话（已自动保留已写盘的 WAV 分轨，可点击录音目录查看）。";
         }
         if (!string.IsNullOrWhiteSpace(_hotkeyService.ConflictWarning))
             FooterStatusText.Text = _hotkeyService.ConflictWarning;
@@ -650,19 +656,32 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_engine.IsRecording)
+        if (_engine.IsRecording || _engine.RecorderState == RecorderState.Stopping)
         {
             string? dir = _engine.StopRecording();
-            RecordBtn.Content = "⏺ 开始分轨录制";
-            RecordBtn.Background = RecordIdleBg;
-            RecordingStatusText.Text = $"已保存至：{dir}";
-            FooterStatusText.Text = $"多轨分角色录音已保存（每路独立 WAV + session_manifest.json）：{dir}";
+            if (_engine.RecorderState == RecorderState.Stopping)
+            {
+                RecordBtn.IsEnabled = false;
+                RecordBtn.Content = "⏳ 收尾落盘中...";
+                RecordBtn.Background = StoppedBg;
+                RecordingStatusText.Text = "⏳ 后台写盘收尾中，请稍候...";
+                FooterStatusText.Text = "录音正在后台完成最后落盘，收尾完成后将自动保存关闭。";
+            }
+            else
+            {
+                RecordBtn.IsEnabled = true;
+                RecordBtn.Content = "⏺ 开始分轨录制";
+                RecordBtn.Background = RecordIdleBg;
+                RecordingStatusText.Text = $"已保存至：{dir}";
+                FooterStatusText.Text = $"多轨分角色录音已保存（每路独立 WAV + session_manifest.json）：{dir}";
+            }
         }
         else
         {
             try
             {
                 string dir = _engine.StartRecording();
+                RecordBtn.IsEnabled = true;
                 RecordBtn.Content = "⏹ 停止录制";
                 RecordBtn.Background = DangerBg;
                 RecordingStatusText.Text = "录制中 00:00:00";
@@ -750,6 +769,7 @@ public partial class MainWindow : Window
 
     private void ResetRecordingButtonVisuals(string statusMsg)
     {
+        RecordBtn.IsEnabled = true;
         RecordBtn.Content = "⏺ 开始分轨录制";
         RecordBtn.Background = RecordIdleBg;
         RecordingStatusText.Text = statusMsg;
@@ -790,9 +810,37 @@ public partial class MainWindow : Window
                 if (_engine.IsRecording)
                     ResetRecordingButtonVisuals("已因切换虚拟声卡自动停止并保存");
             }
-            ApplyAndPersistConfig();
+
+            string? prevRoomId = _savedConfig.RoomSpeakerRenderDeviceId;
+            string? swapWarning = ApplyAndPersistConfig();
             if (isRoomSpeakerOnly)
-                FooterStatusText.Text = "现场音响 / 调音台输出已无缝热切换（会议音频未中断）。";
+            {
+                if (!string.IsNullOrWhiteSpace(swapWarning))
+                {
+                    _suppressReload = true;
+                    try
+                    {
+                        RoomSpkCombo.SelectedValue = prevRoomId ?? string.Empty;
+                        UpdateDeviceAssignmentStates();
+                    }
+                    finally
+                    {
+                        _suppressReload = false;
+                    }
+                    _savedConfig = BuildConfigFromUi();
+                    PersistConfig(_savedConfig);
+                    FooterStatusText.Text = $"⚠ {swapWarning}";
+                    MessageBox.Show(swapWarning, "现场音响切换失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                else if (string.IsNullOrWhiteSpace(RoomSpkCombo.SelectedValue as string))
+                {
+                    FooterStatusText.Text = "已关闭现场音响 / 调音台输出（会议音频未中断）。";
+                }
+                else
+                {
+                    FooterStatusText.Text = "现场音响 / 调音台输出已无缝热切换（会议音频未中断）。";
+                }
+            }
         }
     }
 
@@ -863,12 +911,12 @@ public partial class MainWindow : Window
         CommitChannelSelectionChange();
     }
 
-    private void ApplyAndPersistConfig()
+    private string? ApplyAndPersistConfig()
     {
         var cfg = BuildConfigFromUi();
         _savedConfig = cfg;
         PersistConfig(cfg);
-        _engine.UpdateConfig(cfg);
+        return _engine.UpdateConfig(cfg);
     }
 
     private void RefreshDevices_Click(object sender, RoutedEventArgs e)
@@ -888,6 +936,7 @@ public partial class MainWindow : Window
         if (_engine.IsRunning)
         {
             _engine.Stop();
+            RecordBtn.IsEnabled = true;
             RecordBtn.Content = "⏺ 开始分轨录制";
             RecordBtn.Background = RecordIdleBg;
             UpdateRunningVisuals(false);
@@ -1343,9 +1392,30 @@ public partial class MainWindow : Window
             catch { }
         }
 
-        if (t.IsRecording)
+        if (t.RecorderState == "Stopping")
         {
-            RecordingStatusText.Text = $"⏺ 录制中 {t.RecordingDurationText}（独立分轨 WAV）";
+            RecordBtn.IsEnabled = false;
+            RecordBtn.Content = "⏳ 收尾落盘中...";
+            RecordingStatusText.Text = t.RecordingQueueDepth > 0
+                ? $"⏳ 后台写盘收尾中（剩余队列 {t.RecordingQueueDepth}）..."
+                : "⏳ 后台写盘收尾中...";
+        }
+        else if (t.IsRecording)
+        {
+            if (!RecordBtn.IsEnabled)
+                RecordBtn.IsEnabled = true;
+            if (t.RecordingDroppedFrames > 0 || t.RecordingQueueDepth > 256)
+                RecordingStatusText.Text = $"⏺ 录制中 {t.RecordingDurationText}（队列 {t.RecordingQueueDepth} | 丢帧 {t.RecordingDroppedFrames}）";
+            else
+                RecordingStatusText.Text = $"⏺ 录制中 {t.RecordingDurationText}（独立分轨 WAV）";
+        }
+        else if (!RecordBtn.IsEnabled)
+        {
+            RecordBtn.IsEnabled = true;
+            RecordBtn.Content = "⏺ 开始分轨录制";
+            RecordBtn.Background = RecordIdleBg;
+            string? savedDir = _engine.LastRecordingDirectory;
+            RecordingStatusText.Text = !string.IsNullOrWhiteSpace(savedDir) ? $"已保存至：{savedDir}" : "未录制";
         }
 
         var statsMap = t.Channels.ToDictionary(c => c.ChannelId);

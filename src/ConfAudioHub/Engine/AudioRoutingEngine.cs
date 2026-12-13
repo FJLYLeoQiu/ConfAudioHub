@@ -13,12 +13,12 @@ using NAudio.Wave.SampleProviders;
 namespace ConfAudioHub.Engine;
 
 /// <summary>
-/// Full-featured real-time WASAPI audio routing engine (v0.4):
+/// Full-featured real-time WASAPI audio routing engine (v0.6.1):
 /// - Hot-plug IMMNotificationClient watcher + independent single-channel auto-reconnect
 /// - Lightweight pre-check mic preview mode (LED metering before starting meeting)
 /// - Headset pairing chime generator ("响一声" test tone)
 /// - 10ms master-clock 48kHz float32 mixing, Dugan Auto-Mix, Adaptive/RNNoise Denoiser, N-1 Intercom
-/// - Simultaneous isolated per-speaker WAV multitrack recording
+/// - Simultaneous isolated per-speaker WAV multitrack recording (zero-blocking audio path)
 /// </summary>
 public sealed class AudioRoutingEngine : IDisposable
 {
@@ -66,6 +66,7 @@ public sealed class AudioRoutingEngine : IDisposable
     public bool IsPreviewing => _isPreviewing;
     public bool IsPrivateDiscussion => _isPrivateDiscussion;
     public bool IsRecording => _recorder.IsRecording;
+    public RecorderState RecorderState => _recorder.State;
     public string? LastRecordingDirectory => _recorder.LastSessionDirectory;
 
     public void SetPrivateDiscussion(bool enabled) => _isPrivateDiscussion = enabled;
@@ -104,9 +105,10 @@ public sealed class AudioRoutingEngine : IDisposable
             return _config;
     }
 
-    public void UpdateConfig(EngineConfig newConfig)
+    public string? UpdateConfig(EngineConfig newConfig)
     {
         bool needFullRestart = false;
+        string? hotSwapWarning = null;
         lock (_lifecycleLock)
         {
             bool wasRunning = _isRunning;
@@ -114,7 +116,7 @@ public sealed class AudioRoutingEngine : IDisposable
             _config = newConfig;
 
             if (!wasRunning)
-                return;
+                return null;
 
             // Only restart the entire audio engine if a virtual sound card bridge endpoint changed.
             // Room PA speaker changes are hot-swapped seamlessly without dropping meeting audio.
@@ -130,7 +132,7 @@ public sealed class AudioRoutingEngine : IDisposable
             {
                 if (!string.Equals(oldConfig.RoomSpeakerRenderDeviceId ?? string.Empty, newConfig.RoomSpeakerRenderDeviceId ?? string.Empty, StringComparison.OrdinalIgnoreCase))
                 {
-                    HotSwapRoomSpeakerLocked(newConfig.RoomSpeakerRenderDeviceId);
+                    HotSwapRoomSpeakerLocked(oldConfig.RoomSpeakerRenderDeviceId, newConfig.RoomSpeakerRenderDeviceId, out hotSwapWarning);
                 }
                 HotSyncChannelsLocked(newConfig);
             }
@@ -141,6 +143,8 @@ public sealed class AudioRoutingEngine : IDisposable
             Stop();
             Start();
         }
+
+        return hotSwapWarning;
     }
 
     public void SetDspFlagsLive(bool enableDuganAutoMix, bool enableGlobalDenoiser)
@@ -152,15 +156,35 @@ public sealed class AudioRoutingEngine : IDisposable
         }
     }
 
-    private void HotSwapRoomSpeakerLocked(string? newRoomSpeakerDeviceId)
+    private void HotSwapRoomSpeakerLocked(string? previousRoomSpeakerDeviceId, string? newRoomSpeakerDeviceId, out string? failureWarning)
     {
+        failureWarning = null;
         var oldOut = _roomSpeakerOut;
-        OutputEndpointRuntime? nextOut = null;
-        if (!string.IsNullOrWhiteSpace(newRoomSpeakerDeviceId))
+
+        // Case 1: User intentionally cleared Room PA output
+        if (string.IsNullOrWhiteSpace(newRoomSpeakerDeviceId))
         {
-            using var enumerator = new MMDeviceEnumerator();
+            _roomSpeakerOut = null;
+            if (oldOut is not null)
+                _pendingDispose.Enqueue(oldOut);
+            return;
+        }
+
+        // Case 2: User selected a new Room PA output -> open first; only swap & dispose old on success
+        OutputEndpointRuntime? nextOut;
+        using (var enumerator = new MMDeviceEnumerator())
+        {
             nextOut = OutputEndpointRuntime.TryOpen(enumerator, newRoomSpeakerDeviceId);
         }
+
+        if (nextOut is null)
+        {
+            // Keep old working endpoint untouched and revert config so UI/state stay consistent
+            _config.RoomSpeakerRenderDeviceId = previousRoomSpeakerDeviceId;
+            failureWarning = "新选择的现场音响设备打开失败，已保留原输出设备继续播放（会议未中断）。";
+            return;
+        }
+
         _roomSpeakerOut = nextOut;
         if (oldOut is not null)
             _pendingDispose.Enqueue(oldOut);
@@ -686,7 +710,10 @@ public sealed class AudioRoutingEngine : IDisposable
             ChannelDsp.LinearToDb(_remoteDuckingGainLin),
             chStats,
             _isPrivateDiscussion,
-            bridgeWarning
+            bridgeWarning,
+            _recorder.State.ToString(),
+            _recorder.CurrentQueueDepth,
+            _recorder.CurrentDroppedFrames
         );
     }
 
@@ -696,7 +723,6 @@ public sealed class AudioRoutingEngine : IDisposable
         double nextTickMs = 0.0;
 
         float[] remoteFrame = new float[FrameSamples];
-        float[] aecRefFrame = new float[FrameSamples];
         float[] confOutFrame = new float[FrameSamples];
         float[] fullMixFrame = new float[FrameSamples];
         float[] headsetMixFrame = new float[FrameSamples];
@@ -732,14 +758,8 @@ public sealed class AudioRoutingEngine : IDisposable
             var roomSpkOut = _roomSpeakerOut;
             bool roomPaPlaying = _config.RoomSpeakerEnabled && roomSpkOut is not null && !roomSpkOut.IsFaulted;
             bool softwareAecNeeded = roomPaPlaying || speakerphonesPlayingRemote >= 2;
-            if (softwareAecNeeded)
-            {
-                float refScale = roomPaPlaying
-                    ? ChannelDsp.DbToLinear(_config.RoomSpeakerGainDb)
-                    : ChannelDsp.DbToLinear(_config.RemoteReturnGainDb);
-                for (int i = 0; i < FrameSamples; i++)
-                    aecRefFrame[i] = MathF.Tanh(remoteFrame[i] * refScale);
-            }
+            float roomPaGainLin = roomPaPlaying ? ChannelDsp.DbToLinear(_config.RoomSpeakerGainDb) : 0.0f;
+            float remoteLin = ChannelDsp.DbToLinear(_config.RemoteReturnGainDb);
 
             foreach (var ch in activeList)
             {
@@ -756,7 +776,14 @@ public sealed class AudioRoutingEngine : IDisposable
                 {
                     if (_config.EnableSoftwareAec && softwareAecNeeded && ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone)
                     {
-                        ch.Aec.ProcessInPlace(ch.WorkFrame, aecRefFrame);
+                        // Per-device echo reference scaling: match actual playback gain path for this speakerphone
+                        bool chPlaysRemote = ch.Config.ReceiveConferenceAudio && ch.Render is not null;
+                        float chRefScale = roomPaPlaying
+                            ? (chPlaysRemote ? roomPaGainLin + remoteLin * ChannelDsp.DbToLinear(ch.Config.OutputGainDb) : roomPaGainLin)
+                            : (chPlaysRemote ? remoteLin * ChannelDsp.DbToLinear(ch.Config.OutputGainDb) : remoteLin);
+                        for (int i = 0; i < FrameSamples; i++)
+                            ch.AecRefFrame[i] = MathF.Tanh(remoteFrame[i] * chRefScale);
+                        ch.Aec.ProcessInPlace(ch.WorkFrame, ch.AecRefFrame);
                     }
                     ch.Dsp.ProcessInPlace(
                         ch.WorkFrame,
@@ -827,14 +854,13 @@ public sealed class AudioRoutingEngine : IDisposable
             if (_recorder.IsRecording)
             {
                 for (int i = 0; i < FrameSamples; i++)
-                    fullMixFrame[i] = MathF.Tanh(confOutFrame[i] + remoteFrame[i]);
+                    fullMixFrame[i] = MathF.Tanh(confOutFrame[i] + remoteFrame[i] * remoteLin);
                 _recorder.WriteTrackFrame("__remote__", remoteFrame);
                 _recorder.WriteTrackFrame("__fullmix__", fullMixFrame);
                 _recorder.WriteTrackFrame("__master__", confOutFrame);
                 _recorder.UpdateVadState("__remote__", "远端参会人", _remoteInLevelDb > -45.0f);
             }
 
-            float remoteLin = ChannelDsp.DbToLinear(_config.RemoteReturnGainDb);
             float intercomLin = ChannelDsp.DbToLinear(_config.LocalIntercomGainDb);
 
             foreach (var target in activeList)
@@ -954,6 +980,7 @@ public sealed class AudioRoutingEngine : IDisposable
         public ChannelDsp Dsp { get; } = new(MasterSampleRate);
         public AcousticEchoCanceller Aec { get; } = new(1920);
         public float[] WorkFrame { get; } = new float[FrameSamples];
+        public float[] AecRefFrame { get; } = new float[FrameSamples];
         public float LastDuganGain { get; set; } = 1.0f;
         public bool IsReconnecting { get; private set; }
 

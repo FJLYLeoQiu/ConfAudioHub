@@ -1,5 +1,21 @@
 # Changelog — ConfAudioHub 完整版本修订清单
 
+## [v0.6.1] - 2026-12-13
+- **P1-A 录音实时线程零阻塞与崩溃修复**：
+  - `MultitrackRecorder` 引入明确状态机（`Stopped` / `Recording` / `Stopping` / `Faulted`）与每会话独立 `RecordingSession`，由 `WriterLoop` 独占 `WaveFileWriter` 释放权，消除 `Stop()` 超时竞态。
+  - **彻底消除实时混音线程锁竞争**：`VadSync` 仅保护内存状态（微秒级），`PersistSegmentsSnapshot` / `PersistManifestSnapshot` 在短锁内复制快照后于锁外执行 JSON 序列化与原子落盘；`EnsureTrack()` 改为向 FIFO 队列投递 `AddTrack` 任务，动态建轨与补静音完全在后台 I/O 线程完成。
+  - 新增队列 75% 高水位告警、分轨丢帧计数、连续 50 帧丢帧自动熔断，并在 UI 显示队列积压/丢帧及「收尾落盘中」状态直到真正 `Stopped`。
+  - 默认录音目录迁至 `%LocalAppData%\ConfAudioHub\Recordings`，目录名防碰撞，新增 `98_完整会议混音.wav`（本地上行 + 远端回传），启动自动扫描并修复上次异常中断会话的未封口 WAV 文件头（`RepairIncompleteSession`）。
+- **P1-B 现场音响热切换失败保护与会议防误断**：
+  - `RoomSpeakerRenderDeviceId` 变更支持无缝热切换；若新设备打开失败，保留原正常输出端点不释放、回退配置并弹窗提示，不再误报切换成功。
+  - 会议运行中（即使未录音）更换虚拟声卡桥接或执行声学校准均增加明确中断确认弹窗。
+- **P1-C 手机遥控安全加固**：
+  - 修复手机端动态渲染 XSS（`innerHTML` -> `document.createElement` + `textContent`）。
+  - Token 升级为 128-bit 随机串，改走 URL Fragment + `X-Auth-Token` 请求头并清除地址栏；控制接口严格校验同源 `Origin`，新增按 IP 40 次/10 秒限流与 5 次失败锁定 60 秒。
+- **P1-D SIMD 40ms AEC 与单元测试扩充**：
+  - `AcousticEchoCanceller` 滤波窗口扩展至 40ms（1920 抽头 @ 48kHz），使用 `System.Numerics.Vector<float>` 连续线性缓冲 SIMD 向量化与 O(1) 增量范数大幅降低 CPU 开销；按通道独立缩放 AEC 参考信号。
+  - 单元测试扩充至 11 项（新增正延迟回声+双讲保护、4 通道 SIMD 实时性能基准、完整混音轨与未完成会话检测、损坏 WAV 头自动修复、严格同源 CSRF 校验）。
+
 ## [v0.6.0] - 2026-12-12
 - **P0 稳定性与热更新升级（不中断会议）**：
   - **配置热更新**：`AudioRoutingEngine.UpdateConfig` 仅在更换虚拟声卡桥接端点时重建引擎；会议中开关 Dugan / 降噪、增删单路设备改为单通道热同步，不再整机断声。

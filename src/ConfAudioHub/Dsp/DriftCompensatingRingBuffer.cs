@@ -34,9 +34,13 @@ public sealed class DriftCompensatingRingBuffer
     private DateTime _lastJitterUtc = DateTime.MinValue;
     private int _jitterEventsInWindow;
 
+    private long _lastWriteUtcTicks;
+
     public double CurrentResampleRatio { get; private set; } = 1.0;
     public double FillRatio => (double)_count / _capacity;
     public double EstimatedLatencyMs => (_count * 1000.0) / _sampleRate;
+    public double TargetLatencyMs => (_targetFillSamples * 1000.0) / _sampleRate;
+    public DateTime LastWriteUtc => new(Interlocked.Read(ref _lastWriteUtcTicks), DateTimeKind.Utc);
     public long UnderrunCount => Interlocked.Read(ref _underrunCount);
     public long OverflowCount => Interlocked.Read(ref _overflowCount);
     public bool HasRecentJitter =>
@@ -93,6 +97,7 @@ public sealed class DriftCompensatingRingBuffer
 
     public void Write(ReadOnlySpan<float> samples)
     {
+        Interlocked.Exchange(ref _lastWriteUtcTicks, DateTime.UtcNow.Ticks);
         lock (_sync)
         {
             bool overflowed = false;

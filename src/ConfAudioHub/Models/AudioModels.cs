@@ -39,6 +39,14 @@ public sealed class InputChannelConfig
     public bool EnableAgc { get; set; } = true;
     public bool EnableHighPass { get; set; } = true;
     public bool EnableDenoiser { get; set; } = true;
+
+    // V0.7 MicDeviceProfile & Zone persistence (backward compatible defaults)
+    public string ZoneId { get; set; } = "table-center";
+    public string ZoneName { get; set; } = "会议桌中部";
+    public MicRole MicRole { get; set; } = MicRole.Table;
+    public int Priority { get; set; } = 50;
+    public double LayoutX { get; set; } = 0.5;
+    public double LayoutY { get; set; } = 0.5;
 }
 
 public sealed class EngineConfig
@@ -52,6 +60,8 @@ public sealed class EngineConfig
     public float RoomSpeakerGainDb { get; set; } = 0.0f;
 
     public bool EnableDuganAutoMix { get; set; } = true;
+    // V0.7 Smart Pickup master switch (false = 100% classic v0.6.1 Dugan fallback)
+    public bool EnableSmartPickup { get; set; } = false;
     public bool EnableRemoteDucking { get; set; } = false;
     public bool EnableSoftwareAec { get; set; } = true;
     public float RemoteDuckingAttenuationDb { get; set; } = -12.0f;
@@ -94,7 +104,18 @@ public sealed record ChannelTelemetry(
     bool HasJitterWarning,
     double ResampleRatio,
     bool IsPrimarySpeaker,
-    bool Muted
+    bool Muted,
+    float PeakDb = -90.0f,
+    float VadProbability = 0.0f,
+    float EstimatedSnrDb = 0.0f,
+    float ClippingRatio = 0.0f,
+    float EchoResidualRatio = -1.0f,
+    float QualityScore = 0.0f,
+    double EstimatedDriftPpm = 0.0,
+    bool IsClockAligned = true,
+    string ZoneId = "table-center",
+    string MicRole = "Table",
+    string HealthStatus = "Healthy"
 );
 
 public sealed record EngineTelemetry(

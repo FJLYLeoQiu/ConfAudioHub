@@ -33,6 +33,8 @@ public sealed class AcousticEchoCanceller
     }
 
     public int FilterLengthSamples => _taps;
+    public float LastEchoResidualRatio { get; private set; } = -1.0f;
+    public bool LastDoubleTalkDetected { get; private set; }
 
     public int DelayMs
     {
@@ -46,6 +48,8 @@ public sealed class AcousticEchoCanceller
         Array.Clear(_refLinear);
         Array.Clear(_delayRing);
         _delayWritePos = 0;
+        LastEchoResidualRatio = -1.0f;
+        LastDoubleTalkDetected = false;
     }
 
     /// <summary>
@@ -95,18 +99,22 @@ public sealed class AcousticEchoCanceller
 
         if (farEnergy < 1e-6f)
         {
+            LastEchoResidualRatio = -1.0f;
+            LastDoubleTalkDetected = false;
             // Slide history window forward without running NLMS
             Array.Copy(_refLinear, len, _refLinear, 0, histPrefix);
             return;
         }
 
         bool doubleTalk = micEnergy > farEnergy * 1.8f && micEnergy > 1e-3f;
+        LastDoubleTalkDetected = doubleTalk;
         const float mu = 0.18f;
         const float eps = 1e-4f;
         int vecSize = Vector<float>.Count;
 
         // Precompute initial sliding window energy for i = 0 (indices [0 .. _taps - 1])
         float normSq = eps + DotSimd(_refLinear, 0, _refLinear, 0, _taps, vecSize);
+        float errEnergy = 0f;
 
         for (int i = 0; i < len; i++)
         {
@@ -120,7 +128,9 @@ public sealed class AcousticEchoCanceller
 
             float echoEst = DotSimd(_weights, 0, _refLinear, i, _taps, vecSize);
             float err = micBlock[i] - echoEst;
-            micBlock[i] = Math.Clamp(err, -1.0f, 1.0f);
+            float clamped = Math.Clamp(err, -1.0f, 1.0f);
+            micBlock[i] = clamped;
+            errEnergy += clamped * clamped;
 
             if (!doubleTalk)
             {
@@ -128,6 +138,10 @@ public sealed class AcousticEchoCanceller
                 UpdateWeightsSimd(_weights, _refLinear, i, step, _taps, vecSize);
             }
         }
+
+        LastEchoResidualRatio = (!doubleTalk && micEnergy > 1e-6f)
+            ? Math.Clamp(errEnergy / micEnergy, 0.0f, 1.0f)
+            : -1.0f;
 
         // Preserve last (_taps - 1) aligned reference samples for the next block
         Array.Copy(_refLinear, len, _refLinear, 0, histPrefix);

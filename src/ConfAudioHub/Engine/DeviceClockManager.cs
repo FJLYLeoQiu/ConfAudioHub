@@ -108,9 +108,11 @@ public sealed class DeviceClockManager
     public void UpdateFromRingBuffer(string channelId, int nativeSampleRate, DriftCompensatingRingBuffer ringBuffer, bool isConnected)
     {
         long nowTicks = Stopwatch.GetTimestamp();
-        long firstTs = ringBuffer.FirstWriteTimestampTicks;
-        long lastTs = ringBuffer.LastWriteTimestampTicks;
-        double observedSec = (firstTs > 0 && lastTs > firstTs)
+        bool hasArrivalSnapshot = ringBuffer.TryGetArrivalRateSnapshot(
+            out long firstTs,
+            out long lastTs,
+            out long samplesSinceFirstWrite);
+        double observedSec = hasArrivalSnapshot && firstTs > 0 && lastTs > firstTs
             ? (lastTs - firstTs) / (double)Stopwatch.Frequency
             : 0.0;
 
@@ -125,7 +127,7 @@ public sealed class DeviceClockManager
             overflowCount: ringBuffer.OverflowCount,
             hasRecentJitter: ringBuffer.HasRecentJitter,
             isConnected: isConnected,
-            samplesSinceFirstWrite: ringBuffer.SamplesSinceFirstWrite,
+            samplesSinceFirstWrite: hasArrivalSnapshot ? samplesSinceFirstWrite : 0,
             observedElapsedSeconds: observedSec,
             lastBufferWriteTimestampTicks: lastTs,
             measuredTimestampTicks: nowTicks

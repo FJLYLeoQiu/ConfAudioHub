@@ -1,5 +1,6 @@
 using System.IO;
 using System.Collections.Concurrent;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using NAudio.Wave;
 
@@ -20,7 +21,11 @@ public sealed class MultitrackRecorder : IDisposable
     private const int MaxQueuedItems = 4096;     // bounded backlog to prevent unbounded RAM if disk stalls
     private const long MinFreeDiskBytes = 100L * 1024 * 1024; // 100 MB minimum free space
 
-    private static readonly JsonSerializerOptions PrettyJsonOpts = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions PrettyJsonOpts = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
 
     private sealed class VadTracker
     {

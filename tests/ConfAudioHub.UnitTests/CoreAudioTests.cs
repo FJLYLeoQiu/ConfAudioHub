@@ -825,4 +825,54 @@ public sealed class CoreAudioTests
         Assert.Equal(MicRole.Table, cfg.Channels[0].MicRole);
         Assert.Equal(50, cfg.Channels[0].Priority);
     }
+
+    [Fact]
+    public void RingBuffer_ArrivalRateSnapshotIsConsistentAcrossWriteAndClear()
+    {
+        var rb = new DriftCompensatingRingBuffer(capacityPow2: 16384, targetFillSamples: 1920, sampleRate: 48000);
+        var frame = new float[480];
+
+        rb.Write(frame);
+        Assert.True(rb.TryGetArrivalRateSnapshot(out long first1, out long last1, out long samples1));
+        Assert.True(first1 > 0);
+        Assert.True(last1 >= first1);
+        Assert.Equal(0, samples1);
+
+        rb.Write(frame);
+        Assert.True(rb.TryGetArrivalRateSnapshot(out long first2, out long last2, out long samples2));
+        Assert.Equal(first1, first2);
+        Assert.True(last2 >= last1);
+        Assert.Equal(480, samples2);
+
+        rb.Clear();
+        Assert.True(rb.TryGetArrivalRateSnapshot(out long first3, out long last3, out long samples3));
+        Assert.Equal(0, first3);
+        Assert.Equal(0, last3);
+        Assert.Equal(0, samples3);
+    }
+
+    [Fact]
+    public void DeviceClockManager_DoesNotCreateChannelStateFromUpdatePath()
+    {
+        var manager = new DeviceClockManager();
+
+        manager.UpdateObservation(
+            "not-registered", 48000, 48000, 40.0, 40.0, 1.0,
+            0, 0, false, true, 48000, 1.0, 100, 200);
+
+        Assert.False(manager.TryGetMetrics("not-registered", out _));
+
+        manager.RegisterChannel("registered");
+        manager.UpdateObservation(
+            "registered", 48000, 48000, 40.0, 40.0, 1.0,
+            0, 0, false, true, 48000, 1.0, 100, 200);
+        Assert.True(manager.TryGetMetrics("registered", out var metrics));
+        Assert.Equal(1, metrics.FrameSequence);
+
+        manager.RemoveChannel("registered");
+        manager.UpdateObservation(
+            "registered", 48000, 48000, 40.0, 40.0, 1.0,
+            0, 0, false, true, 48000, 1.0, 100, 300);
+        Assert.False(manager.TryGetMetrics("registered", out _));
+    }
 }

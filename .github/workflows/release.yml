@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: '发布版本号（如 v0.2.1）'
+        description: '发布版本号（如 v0.6.0）'
         required: true
-        default: 'v0.2.1'
+        default: 'v0.6.0'
 
 permissions:
   contents: write
@@ -32,6 +32,9 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+          
+      - name: Run Unit Tests
+        run: dotnet test tests/ConfAudioHub.UnitTests/ConfAudioHub.UnitTests.csproj -c Release
 
       - name: Publish Single-File EXE (win-x64)
         run: |

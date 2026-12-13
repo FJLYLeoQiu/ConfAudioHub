@@ -121,3 +121,12 @@
 
 ## [v0.1.0] - 2026-12-10
 - 初始 MVP：实现 48kHz/10ms WASAPI 多路并发混音、PI 控制动态重采样环形缓冲区（抗时钟漂移）、单路语音 DSP、Dugan 自动混音、N-1 本地对讲及 SysVAD 迁移文档。
+
+## Unreleased — Stage 2 telemetry consistency
+
+- Reject unvalidated SeqLock snapshots on read contention.
+- Return Raw/Processed microphone quality only when both snapshots share a frame sequence.
+- Prevent real-time clock telemetry from recreating state for hot-removed channels.
+- Read ring-buffer arrival timestamps and sample counters through a version-validated snapshot.
+- Clarify that host-arrival rate deviation is not a hardware clock measurement and AEC residual ratio is not ERLE.
+

@@ -191,6 +191,8 @@ public sealed class AudioRoutingEngine : IDisposable
                 var runtime = new ChannelRuntime(chCfg, cap, render);
                 runtime.Aec.DelayMs = chCfg.AcousticDelayMs;
                 _channels[chId] = runtime;
+                if (_recorder.IsRecording)
+                    _recorder.EnsureTrack(chCfg.ChannelId, chCfg.Label);
             }
         }
         finally
@@ -823,6 +825,11 @@ public sealed class AudioRoutingEngine : IDisposable
                     foreach (var src in activeList)
                     {
                         if (src.Config.ChannelId == target.Config.ChannelId)
+                            continue;
+                        // In hybrid hall mode, avoid routing tabletop speakerphone pickup back into in-ear headsets (prevents self-echo)
+                        if (!privateDiscussion &&
+                            target.Config.DeviceRole == ChannelDeviceRole.InEarHeadset &&
+                            src.Config.DeviceRole == ChannelDeviceRole.Speakerphone)
                             continue;
                         bool srcSendsIntercom = privateDiscussion || src.Config.SendToLocalIntercom;
                         if (!src.Config.Enabled || src.Config.Muted || !srcSendsIntercom)

@@ -30,6 +30,8 @@ public sealed class AudioRoutingEngine : IDisposable
     private readonly MultitrackRecorder _recorder = new();
     private readonly ConcurrentDictionary<string, ChannelRuntime> _channels = new();
     private readonly ConcurrentDictionary<string, PreviewCaptureRuntime> _previewCaptures = new();
+    private readonly ConcurrentQueue<IDisposable> _pendingDispose = new();
+    private readonly object _bridgeReconnectLock = new();
 
     private readonly MMDeviceEnumerator _watcherEnumerator;
     private readonly DeviceNotificationWatcher _deviceWatcher;
@@ -38,6 +40,7 @@ public sealed class AudioRoutingEngine : IDisposable
     private EngineConfig _config = new();
     private volatile bool _isRunning;
     private volatile bool _isPreviewing;
+    private volatile bool _isPrivateDiscussion;
     private CancellationTokenSource? _cts;
     private Thread? _mixThread;
 
@@ -56,11 +59,15 @@ public sealed class AudioRoutingEngine : IDisposable
     private const uint EsSystemRequired = 0x00000001;
 
     public event Action? DevicesChanged;
+    public event Action<string>? RecordingFaulted;
 
     public bool IsRunning => _isRunning;
     public bool IsPreviewing => _isPreviewing;
+    public bool IsPrivateDiscussion => _isPrivateDiscussion;
     public bool IsRecording => _recorder.IsRecording;
     public string? LastRecordingDirectory => _recorder.LastSessionDirectory;
+
+    public void SetPrivateDiscussion(bool enabled) => _isPrivateDiscussion = enabled;
 
     public AudioRoutingEngine()
     {
@@ -72,6 +79,7 @@ public sealed class AudioRoutingEngine : IDisposable
         }
         catch { }
 
+        _recorder.RecordingFaulted += msg => RecordingFaulted?.Invoke(msg);
         _reconnectTimer = new Timer(_ => TryAutoReconnectDisconnectedChannels(), null, 1500, 1500);
     }
 
@@ -145,12 +153,12 @@ public sealed class AudioRoutingEngine : IDisposable
             .Where(c => c.Enabled && !string.IsNullOrWhiteSpace(c.CaptureDeviceId))
             .ToDictionary(c => c.ChannelId, StringComparer.OrdinalIgnoreCase);
 
-        // 1. Dispose removed or disabled channels without touching active peers
+        // 1. Defer disposal of removed or disabled channels to MixLoop end-of-frame (prevents native rnnoise UAF)
         foreach (var existingId in _channels.Keys.ToList())
         {
             if (!desired.ContainsKey(existingId) && _channels.TryRemove(existingId, out var removed))
             {
-                removed.Dispose();
+                _pendingDispose.Enqueue(removed);
             }
         }
 
@@ -171,7 +179,7 @@ public sealed class AudioRoutingEngine : IDisposable
                         continue;
                     }
                     if (_channels.TryRemove(chId, out var oldRt))
-                        oldRt.Dispose();
+                        _pendingDispose.Enqueue(oldRt);
                 }
 
                 enumerator ??= new MMDeviceEnumerator();
@@ -392,11 +400,22 @@ public sealed class AudioRoutingEngine : IDisposable
 
     public string? StopRecording() => _recorder.Stop();
 
-    public void Start()
+    public EngineStartReport Start()
     {
         lock (_lifecycleLock)
         {
-            if (_isRunning) return;
+            if (_isRunning)
+            {
+                int readyNow = _channels.Values.Count(c => c.Capture is not null && !c.Capture.IsFaulted);
+                return new EngineStartReport(
+                    _virtualMicOut is not null && !_virtualMicOut.IsFaulted,
+                    !string.IsNullOrWhiteSpace(_config.VirtualSpeakerCaptureDeviceId),
+                    _virtualSpeakerIn is not null && !_virtualSpeakerIn.IsFaulted,
+                    !string.IsNullOrWhiteSpace(_config.RoomSpeakerRenderDeviceId),
+                    _roomSpeakerOut is not null && !_roomSpeakerOut.IsFaulted,
+                    readyNow,
+                    _channels.Count);
+            }
             StopPreviewMetersInternal();
 
             using var enumerator = new MMDeviceEnumerator();
@@ -411,12 +430,16 @@ public sealed class AudioRoutingEngine : IDisposable
                 _roomSpeakerOut = OutputEndpointRuntime.TryOpen(enumerator, _config.RoomSpeakerRenderDeviceId);
 
             _channels.Clear();
+            int requested = 0;
+            int ready = 0;
             foreach (var chCfg in _config.Channels)
             {
                 if (!chCfg.Enabled || string.IsNullOrWhiteSpace(chCfg.CaptureDeviceId))
                     continue;
 
+                requested++;
                 var cap = InputCaptureRuntime.TryOpen(enumerator, chCfg.CaptureDeviceId);
+                if (cap is not null) ready++;
                 OutputEndpointRuntime? render = null;
                 if (!string.IsNullOrWhiteSpace(chCfg.PairedRenderDeviceId))
                     render = OutputEndpointRuntime.TryOpen(enumerator, chCfg.PairedRenderDeviceId);
@@ -436,6 +459,15 @@ public sealed class AudioRoutingEngine : IDisposable
                 Priority = ThreadPriority.Highest
             };
             _mixThread.Start();
+
+            return new EngineStartReport(
+                _virtualMicOut is not null,
+                !string.IsNullOrWhiteSpace(_config.VirtualSpeakerCaptureDeviceId),
+                _virtualSpeakerIn is not null,
+                !string.IsNullOrWhiteSpace(_config.RoomSpeakerRenderDeviceId),
+                _roomSpeakerOut is not null,
+                ready,
+                requested);
         }
     }
 
@@ -459,6 +491,7 @@ public sealed class AudioRoutingEngine : IDisposable
             foreach (var ch in _channels.Values)
                 ch.Dispose();
             _channels.Clear();
+            DrainPendingDisposals();
 
             _virtualMicOut?.Dispose();
             _virtualMicOut = null;
@@ -492,8 +525,53 @@ public sealed class AudioRoutingEngine : IDisposable
             {
                 ch.TryReconnectIfDisconnected(enumerator);
             }
+
+            lock (_bridgeReconnectLock)
+            {
+                var cfg = _config;
+                if (!string.IsNullOrWhiteSpace(cfg.VirtualMicRenderDeviceId) && (_virtualMicOut is null || _virtualMicOut.IsFaulted))
+                {
+                    var reopened = OutputEndpointRuntime.TryOpen(enumerator, cfg.VirtualMicRenderDeviceId);
+                    if (reopened is not null)
+                    {
+                        var oldOut = _virtualMicOut;
+                        _virtualMicOut = reopened;
+                        if (oldOut is not null) _pendingDispose.Enqueue(oldOut);
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(cfg.VirtualSpeakerCaptureDeviceId) && (_virtualSpeakerIn is null || _virtualSpeakerIn.IsFaulted))
+                {
+                    var reopened = InputCaptureRuntime.TryOpen(enumerator, cfg.VirtualSpeakerCaptureDeviceId);
+                    if (reopened is not null)
+                    {
+                        var oldIn = _virtualSpeakerIn;
+                        _virtualSpeakerIn = reopened;
+                        if (oldIn is not null) _pendingDispose.Enqueue(oldIn);
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(cfg.RoomSpeakerRenderDeviceId) && (_roomSpeakerOut is null || _roomSpeakerOut.IsFaulted))
+                {
+                    var reopened = OutputEndpointRuntime.TryOpen(enumerator, cfg.RoomSpeakerRenderDeviceId);
+                    if (reopened is not null)
+                    {
+                        var oldRoom = _roomSpeakerOut;
+                        _roomSpeakerOut = reopened;
+                        if (oldRoom is not null) _pendingDispose.Enqueue(oldRoom);
+                    }
+                }
+            }
         }
         catch { }
+    }
+
+    private void DrainPendingDisposals()
+    {
+        while (_pendingDispose.TryDequeue(out var item))
+        {
+            try { item.Dispose(); } catch { }
+        }
     }
 
     public EngineTelemetry GetTelemetry()
@@ -561,6 +639,20 @@ public sealed class AudioRoutingEngine : IDisposable
             ? "RNNoise AI (Native)"
             : "内置自适应降噪";
 
+        string? bridgeWarning = null;
+        if (_isRunning)
+        {
+            var issues = new List<string>();
+            if (!string.IsNullOrWhiteSpace(_config.VirtualMicRenderDeviceId) && (_virtualMicOut is null || _virtualMicOut.IsFaulted))
+                issues.Add("虚拟麦通道断开(重连中)");
+            if (!string.IsNullOrWhiteSpace(_config.VirtualSpeakerCaptureDeviceId) && (_virtualSpeakerIn is null || _virtualSpeakerIn.IsFaulted))
+                issues.Add("远端回传断开(重连中)");
+            if (!string.IsNullOrWhiteSpace(_config.RoomSpeakerRenderDeviceId) && _config.RoomSpeakerEnabled && (_roomSpeakerOut is null || _roomSpeakerOut.IsFaulted))
+                issues.Add("现场音响断开(重连中)");
+            if (issues.Count > 0)
+                bridgeWarning = string.Join(" · ", issues);
+        }
+
         return new EngineTelemetry(
             _isRunning,
             _isPreviewing,
@@ -571,7 +663,9 @@ public sealed class AudioRoutingEngine : IDisposable
             _remoteInLevelDb,
             _roomSpeakerOutLevelDb,
             ChannelDsp.LinearToDb(_remoteDuckingGainLin),
-            chStats
+            chStats,
+            _isPrivateDiscussion,
+            bridgeWarning
         );
     }
 
@@ -583,8 +677,9 @@ public sealed class AudioRoutingEngine : IDisposable
         float[] remoteFrame = new float[FrameSamples];
         float[] confOutFrame = new float[FrameSamples];
         float[] headsetMixFrame = new float[FrameSamples];
+        float[] silentFrame = new float[FrameSamples];
         var activeList = new List<ChannelRuntime>(16);
-        var duganInputs = new List<(string ChannelId, float[] Frame, bool Enabled)>(16);
+        var duganRmsInputs = new List<(string ChannelId, float Rms, bool Enabled)>(16);
 
         try
         {
@@ -592,15 +687,17 @@ public sealed class AudioRoutingEngine : IDisposable
             while (!ct.IsCancellationRequested)
             {
             nextTickMs += 10.0;
+            bool privateDiscussion = _isPrivateDiscussion;
 
             Array.Clear(remoteFrame);
-            if (_virtualSpeakerIn is not null && !_virtualSpeakerIn.IsFaulted)
-                _virtualSpeakerIn.RingBuffer.ReadResampled(remoteFrame);
+            var virtualSpkIn = _virtualSpeakerIn;
+            if (virtualSpkIn is not null && !virtualSpkIn.IsFaulted)
+                virtualSpkIn.RingBuffer.ReadResampled(remoteFrame);
             _remoteInLevelDb = Math.Clamp(ComputeRmsDb(remoteFrame), -90.0f, 0.0f);
 
             activeList.Clear();
             foreach (var item in _channels.Values) activeList.Add(item);
-            duganInputs.Clear();
+            duganRmsInputs.Clear();
             bool globalDenoiser = _config.EnableGlobalDenoiser;
             int activeSpeakerphoneCount = 0;
             for (int i = 0; i < activeList.Count; i++)
@@ -608,15 +705,22 @@ public sealed class AudioRoutingEngine : IDisposable
                 if (activeList[i].Config.Enabled && activeList[i].Config.DeviceRole == ChannelDeviceRole.Speakerphone)
                     activeSpeakerphoneCount++;
             }
-            bool softwareAecNeeded = (_config.RoomSpeakerEnabled && _roomSpeakerOut is not null) || activeSpeakerphoneCount >= 2;
+            var roomSpkOut = _roomSpeakerOut;
+            bool softwareAecNeeded = (_config.RoomSpeakerEnabled && roomSpkOut is not null && !roomSpkOut.IsFaulted) || activeSpeakerphoneCount >= 2;
 
             foreach (var ch in activeList)
             {
                 Array.Clear(ch.WorkFrame);
                 var cap = ch.Capture;
-                if (cap is not null && !cap.IsFaulted && ch.Config.Enabled && !ch.Config.Muted)
+                bool capAlive = cap is not null && !cap.IsFaulted && ch.Config.Enabled;
+                if (capAlive)
                 {
-                    cap.RingBuffer.ReadResampled(ch.WorkFrame);
+                    // Always drain ring buffer even while muted to prevent 341ms stale-audio burst on unmute
+                    cap!.RingBuffer.ReadResampled(ch.WorkFrame);
+                }
+
+                if (capAlive && !ch.Config.Muted)
+                {
                     if (_config.EnableSoftwareAec && softwareAecNeeded && ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone)
                     {
                         ch.Aec.ProcessInPlace(ch.WorkFrame, remoteFrame);
@@ -630,19 +734,32 @@ public sealed class AudioRoutingEngine : IDisposable
                         globalDenoiser && ch.Config.EnableDenoiser
                     );
                 }
-
-                // Write isolated clean post-DSP speaker track & VAD timeline if multitrack recording is active
-                if (_recorder.IsRecording)
+                else
                 {
-                    _recorder.WriteTrackFrame(ch.Config.ChannelId, ch.WorkFrame);
-                    _recorder.UpdateVadState(ch.Config.ChannelId, ch.Config.Label, cap is not null && !cap.IsFaulted && !ch.Config.Muted && ch.Dsp.VoiceActive);
+                    Array.Clear(ch.WorkFrame);
+                    ch.Dsp.ResetMeter();
                 }
 
-                bool feedsConf = cap is not null && !cap.IsFaulted && ch.Config.Enabled && !ch.Config.Muted && ch.Config.SendToConference;
-                duganInputs.Add((ch.Config.ChannelId, ch.WorkFrame, feedsConf));
+                // Write isolated clean post-DSP speaker track & VAD timeline (muted to silence during private discussion)
+                if (_recorder.IsRecording)
+                {
+                    if (privateDiscussion)
+                    {
+                        _recorder.WriteTrackFrame(ch.Config.ChannelId, silentFrame);
+                        _recorder.UpdateVadState(ch.Config.ChannelId, ch.Config.Label, false);
+                    }
+                    else
+                    {
+                        _recorder.WriteTrackFrame(ch.Config.ChannelId, ch.WorkFrame);
+                        _recorder.UpdateVadState(ch.Config.ChannelId, ch.Config.Label, capAlive && !ch.Config.Muted && ch.Dsp.VoiceActive);
+                    }
+                }
+
+                bool feedsConf = !privateDiscussion && capAlive && !ch.Config.Muted && ch.Config.SendToConference;
+                duganRmsInputs.Add((ch.Config.ChannelId, ch.Dsp.LastPreAgcRms, feedsConf));
             }
 
-            var duganGains = _autoMixer.ComputeGains(duganInputs, _config.EnableDuganAutoMix);
+            var duganGains = _autoMixer.ComputeGainsFromRms(duganRmsInputs, _config.EnableDuganAutoMix);
 
             // Smooth Remote PA Ducking: when Room PA is loudly playing remote speech, attenuate tabletop speakerphone mics
             // (Jabra) to suppress acoustic echo from PA -> Jabra, while keeping in-ear headset mics at full gain for free interruption.
@@ -659,7 +776,7 @@ public sealed class AudioRoutingEngine : IDisposable
                 float dg = duganGains.GetValueOrDefault(ch.Config.ChannelId, 0.0f);
                 ch.LastDuganGain = dg;
 
-                if (!ch.Config.Enabled || ch.Config.Muted || !ch.Config.SendToConference || dg <= 0.0f)
+                if (privateDiscussion || !ch.Config.Enabled || ch.Config.Muted || !ch.Config.SendToConference || dg <= 0.0f)
                     continue;
 
                 float roleDuck = ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone ? _remoteDuckingGainLin : 1.0f;
@@ -699,13 +816,16 @@ public sealed class AudioRoutingEngine : IDisposable
                         headsetMixFrame[i] += remoteFrame[i] * remoteLin;
                 }
 
-                if (target.Config.ReceiveLocalIntercom)
+                bool targetReceivesIntercom = target.Config.ReceiveLocalIntercom ||
+                    (privateDiscussion && target.Config.DeviceRole == ChannelDeviceRole.InEarHeadset);
+                if (targetReceivesIntercom)
                 {
                     foreach (var src in activeList)
                     {
                         if (src.Config.ChannelId == target.Config.ChannelId)
                             continue;
-                        if (!src.Config.Enabled || src.Config.Muted || !src.Config.SendToLocalIntercom)
+                        bool srcSendsIntercom = privateDiscussion || src.Config.SendToLocalIntercom;
+                        if (!src.Config.Enabled || src.Config.Muted || !srcSendsIntercom)
                             continue;
 
                         for (int i = 0; i < FrameSamples; i++)
@@ -737,6 +857,10 @@ public sealed class AudioRoutingEngine : IDisposable
                 Thread.Sleep((int)(remaining - 1.5));
             while (!ct.IsCancellationRequested && sw.Elapsed.TotalMilliseconds < nextTickMs)
                 Thread.SpinWait(50);
+
+            // Safely dispose any hot-removed channels / faulted endpoints now that no frame references them
+            activeList.Clear();
+            DrainPendingDisposals();
 
             if (sw.Elapsed.TotalMilliseconds - nextTickMs > 50.0)
                 nextTickMs = sw.Elapsed.TotalMilliseconds;

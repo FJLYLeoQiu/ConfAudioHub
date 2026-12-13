@@ -51,7 +51,6 @@ public partial class MainWindow : Window
     private readonly string _configPath = Path.Combine(AppContext.BaseDirectory, "config.json");
 
     private readonly List<ChannelRowViewModel> _allChannels = new();
-    private readonly Dictionary<string, (bool SendToConf, bool SendToIntercom)> _prePrivateState = new();
 
     private SystemTrayService? _trayService;
     private GlobalHotkeyService? _hotkeyService;
@@ -92,6 +91,15 @@ public partial class MainWindow : Window
         _engine.DevicesChanged += () => Dispatcher.BeginInvoke(() =>
         {
             FooterStatusText.Text = "检测到系统音频设备变更：正在自动保活重连已接入通道（未接入设备可点「刷新」更新列表）。";
+        });
+
+        _engine.RecordingFaulted += err => Dispatcher.BeginInvoke(() =>
+        {
+            RecordBtn.Content = "⏺ 开始分轨录制";
+            RecordBtn.Background = RecordIdleBg;
+            RecordingStatusText.Text = "⚠ 录制已异常中止（通话不受影响）";
+            FooterStatusText.Text = err;
+            MessageBox.Show(err, "多轨录音磁盘告警", MessageBoxButton.OK, MessageBoxImage.Warning);
         });
 
         LoadSavedConfig();
@@ -144,7 +152,7 @@ public partial class MainWindow : Window
         WindowRootBorder.Padding = WindowState == WindowState.Maximized ? new Thickness(6) : new Thickness(0);
     }
 
-    private void RestoreFromTray()
+    public void RestoreFromTray()
     {
         Show();
         WindowState = WindowState.Normal;
@@ -585,11 +593,18 @@ public partial class MainWindow : Window
         }
         else
         {
-            string dir = _engine.StartRecording();
-            RecordBtn.Content = "⏹ 停止录制";
-            RecordBtn.Background = DangerBg;
-            RecordingStatusText.Text = "录制中 00:00:00";
-            FooterStatusText.Text = $"正在多轨分角色录制到：{dir}";
+            try
+            {
+                string dir = _engine.StartRecording();
+                RecordBtn.Content = "⏹ 停止录制";
+                RecordBtn.Background = DangerBg;
+                RecordingStatusText.Text = "录制中 00:00:00";
+                FooterStatusText.Text = $"正在多轨分角色录制到：{dir}";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "无法开始录制", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
     }
 
@@ -760,8 +775,25 @@ public partial class MainWindow : Window
         _savedConfig = cfg;
         PersistConfig(cfg);
         _engine.UpdateConfig(cfg);
-        _engine.Start();
+        var startReport = _engine.Start();
         UpdateRunningVisuals(_engine.IsRunning);
+
+        var startWarnings = new List<string>();
+        if (!startReport.VirtualMicReady)
+            startWarnings.Add("• 虚拟声卡写入通道（CABLE Input）打开失败，腾讯会议将听不到声音。");
+        if (startReport.VirtualSpeakerConfigured && !startReport.VirtualSpeakerReady)
+            startWarnings.Add("• 远端会议回传通道（CABLE-B Output）打开失败，听筒将听不到线上发言。");
+        if (startReport.RoomSpeakerConfigured && cfg.RoomSpeakerEnabled && !startReport.RoomSpeakerReady)
+            startWarnings.Add("• 现场调音台 / 3.5mm 耳机口打开失败，后台将持续尝试重连。");
+        if (startReport.ActiveChannelsReady < startReport.ActiveChannelsRequested)
+            startWarnings.Add($"• 有 {startReport.ActiveChannelsRequested - startReport.ActiveChannelsReady} 路麦克风未就绪，后台每 1.5 秒自动重连。");
+
+        if (startWarnings.Count > 0)
+        {
+            MessageBox.Show(
+                "混音引擎已启动，但以下端点打开失败（后台会自动重连）：\n\n" + string.Join("\n", startWarnings),
+                "音频端点告警", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private void RoomSpkLive_Changed(object sender, RoutedEventArgs e)
@@ -830,36 +862,18 @@ public partial class MainWindow : Window
     private void PrivateDiscussion_Click(object sender, RoutedEventArgs e)
     {
         bool enteringPrivate = PrivateDiscussionBtn.IsChecked == true;
+        _engine.SetPrivateDiscussion(enteringPrivate);
         if (enteringPrivate)
         {
-            _prePrivateState.Clear();
-            foreach (var ch in ActiveChannels)
-            {
-                _prePrivateState[ch.ChannelId] = (ch.SendToConference, ch.SendToLocalIntercom);
-                ch.SendToConference = false;
-                ch.SendToLocalIntercom = true;
-            }
             PrivateDiscussionBtn.Content = "🔓 结束私聊（恢复上麦）";
             _trayService?.UpdateState(TrayVisualState.PrivateDiscussion, ActiveChannels.Count);
-            FooterStatusText.Text = "已进入「本地私下讨论」模式：远端会议听不到本地发言，仅同房间蓝牙耳机对讲。";
+            FooterStatusText.Text = "已进入「本地私下讨论」模式（引擎全局拦截）：远端与分轨录音均已静音，切换场景或新接麦也不会泄密。";
         }
         else
         {
-            foreach (var ch in ActiveChannels)
-            {
-                if (_prePrivateState.TryGetValue(ch.ChannelId, out var prev))
-                {
-                    ch.SendToConference = prev.SendToConf;
-                    ch.SendToLocalIntercom = prev.SendToIntercom;
-                }
-                else
-                {
-                    ch.SendToConference = true;
-                }
-            }
             PrivateDiscussionBtn.Content = "🔒 本地私下讨论 (Ctrl+Alt+P)";
             _trayService?.UpdateState(_engine.IsRunning ? TrayVisualState.Running : TrayVisualState.Stopped, ActiveChannels.Count);
-            FooterStatusText.Text = "已恢复会议上麦发言。";
+            FooterStatusText.Text = "已结束私聊，恢复会议上麦发言与分轨录音。";
         }
     }
 
@@ -1151,8 +1165,12 @@ public partial class MainWindow : Window
                 _lastCpuTime = cpuTime;
 
                 double memMb = _currentProcess.WorkingSet64 / (1024.0 * 1024.0);
-                string modeTxt = t.IsRunning ? "运行正常" : (t.IsPreviewing ? "试麦中" : "待机");
-                FooterStateDot.Fill = t.IsRunning ? LedGreen : (t.IsPreviewing ? PreviewFg : PerfDotIdle);
+                string modeTxt = !string.IsNullOrWhiteSpace(t.BridgeHealthWarning)
+                    ? $"⚠ {t.BridgeHealthWarning}"
+                    : (t.IsRunning ? (t.IsPrivateDiscussion ? "🔒 私聊中" : "运行正常") : (t.IsPreviewing ? "试麦中" : "待机"));
+                FooterStateDot.Fill = !string.IsNullOrWhiteSpace(t.BridgeHealthWarning)
+                    ? LedRed
+                    : (t.IsRunning ? (t.IsPrivateDiscussion ? LedAmber : LedGreen) : (t.IsPreviewing ? PreviewFg : PerfDotIdle));
                 FooterPerfText.Text = $"{modeTxt}  |  {ActiveChannels.Count} 路接入  |  48kHz / 10ms  |  CPU {cpuPct:0.0}%  |  内存 {memMb:0.0} MB";
             }
             catch { }

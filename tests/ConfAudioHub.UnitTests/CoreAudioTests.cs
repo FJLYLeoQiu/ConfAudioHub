@@ -789,12 +789,18 @@ public sealed class CoreAudioTests
         rb.ReadResampled(outBuf);
         clockMgr.UpdateFromRingBuffer("mic1", 48000, rb, isConnected: true);
 
+        Assert.True(rb.TryGetArrivalRateSnapshot(out long firstTs, out long lastTs, out long intervalSamples));
+        Assert.True(firstTs > 0);
+        Assert.True(lastTs >= firstTs);
+        Assert.Equal(rb.SamplesSinceFirstWrite, intervalSamples);
+
         Assert.True(clockMgr.TryGetMetrics("mic1", out var stable));
         Assert.True(stable.IsBufferStable);
         Assert.Null(stable.RealClockDriftPpm);
         Assert.Equal(48000, stable.NativeSampleRate);
         Assert.True(stable.LastBufferWriteTimestampTicks > 0);
         Assert.NotEqual(DateTime.MinValue, stable.MeasuredAtUtc);
+        Assert.Null(stable.HostArrivalRateDeviationPpm);
 
         // Overfill buffer far beyond target (+100ms latency error) -> should flag unstable
         for (int i = 0; i < 16; i++) rb.Write(frame);

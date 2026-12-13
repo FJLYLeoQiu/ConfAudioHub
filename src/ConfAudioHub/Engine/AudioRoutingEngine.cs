@@ -750,8 +750,17 @@ public sealed class AudioRoutingEngine : IDisposable
         var list = new List<ChannelQualitySnapshot>(_channels.Count);
         foreach (var ch in _channels.Values)
         {
-            var raw = ch.RawQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Raw");
-            var proc = ch.ProcessedQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Processed");
+            MicQualityMetrics raw = ch.RawQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Raw");
+            MicQualityMetrics proc = ch.ProcessedQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Processed");
+
+            // The analyzers publish independently. Retry briefly so pairs align whenever possible;
+            // ChannelQualitySnapshot.IsFrameAligned exposes the rare remaining race.
+            for (int attempt = 0; attempt < 3 && raw.FrameSequence != proc.FrameSequence; attempt++)
+            {
+                raw = ch.RawQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Raw");
+                proc = ch.ProcessedQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Processed");
+            }
+
             list.Add(new ChannelQualitySnapshot(ch.Config.ChannelId, raw, proc));
         }
         return list;

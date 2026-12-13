@@ -75,7 +75,9 @@ public sealed class DeviceClockManager
                 if (v1 == v2)
                     return copy;
             }
-            return _published;
+            // A default value is a known-consistent unavailable snapshot; never return
+            // the concurrently-mutated struct without validating its sequence.
+            return new ClockSnapshotState { TargetLatencyMs = 40.0, ResampleRatio = 1.0 };
         }
     }
 
@@ -150,8 +152,11 @@ public sealed class DeviceClockManager
         long lastBufferWriteTimestampTicks,
         long measuredTimestampTicks)
     {
+        // Channel state must be registered off the real-time thread. A hot-removed
+        // ChannelRuntime may still exist in MixLoop's local snapshot; skip its telemetry
+        // instead of recreating state (and allocating) from the 10ms audio thread.
         if (!_states.TryGetValue(channelId, out var state))
-            state = _states.GetOrAdd(channelId, static _ => new ChannelClockState());
+            return;
 
         long nextSeq = ++state.FrameSeq;
         long discontinuities = underrunCount + overflowCount;

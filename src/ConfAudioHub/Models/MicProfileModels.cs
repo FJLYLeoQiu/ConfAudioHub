@@ -82,7 +82,8 @@ public sealed class MicDeviceProfile
 /// - SignalHealthScore (0..100): electrical/link health (connected, no clipping, no jitter).
 /// - SpeechQualityScore (0..100 or null): valid ONLY when HasValidSpeech is true; null (N/A) during silence/noise/mute.
 /// - BufferDiscontinuityEvents: ring-buffer underrun + overflow event count (NOT exact dropped sample/frame count).
-/// - EchoResidualRatio: -1 when software AEC is inactive, far-end is silent, or double-talk is active.
+/// - EchoResidualRatio: AEC error-energy / mic-energy proxy (not ERLE or a direct acoustic echo measurement);
+///   -1 when software AEC is inactive, far-end is silent, or double-talk is active.
 /// - MeasuredAtUtc: reconstructed from the real-time monotonic timestamp captured during MixLoop analysis (NOT UI query time).
 /// </summary>
 public sealed record MicQualityMetrics(
@@ -113,14 +114,19 @@ public sealed record ChannelQualitySnapshot(
     string ChannelId,
     MicQualityMetrics RawMicQuality,
     MicQualityMetrics ProcessedAudioQuality
-);
+)
+{
+    /// <summary>True only when Raw and Processed measurements belong to the same MixLoop frame.</summary>
+    public bool IsFrameAligned => RawMicQuality.FrameSequence == ProcessedAudioQuality.FrameSequence;
+}
 
 /// <summary>
 /// Per-device buffer stability and monotonic clock-rate telemetry derived from DriftCompensatingRingBuffer.
 /// IMPORTANT:
 /// - BufferCorrectionPpm reflects PI buffer fill-level correction, NOT true hardware clock drift.
-/// - RealClockDriftPpm is computed ONLY after >= 5s of monotonic elapsed time and cumulative sample count;
-///   it is null when insufficient observation time exists (never fabricated).
+/// - HostArrivalRateDeviationPpm is computed from samples and host-arrival timestamps at the ring-buffer
+///   write boundary after >= 5s; it includes upstream resampling/scheduling effects and is NOT hardware clock drift.
+///   A legacy RealClockDriftPpm alias is retained for compatibility.
 /// - IsBufferStable indicates single-device ring-buffer stability ONLY; it does NOT prove multi-device acoustic time alignment.
 /// - LastBufferWriteTimestampTicks is the host monotonic timestamp when PCM arrived at the ring buffer (NOT hardware capture time).
 /// </summary>
@@ -132,7 +138,7 @@ public sealed record DeviceClockMetrics(
     double TargetLatencyMs,
     double ResampleRatio,
     double BufferCorrectionPpm,
-    double? RealClockDriftPpm,
+    double? HostArrivalRateDeviationPpm,
     long UnderrunCount,
     long OverflowCount,
     long BufferDiscontinuityEvents,
@@ -142,4 +148,9 @@ public sealed record DeviceClockMetrics(
     double MsSinceLastBufferWrite,
     long MeasuredTimestampTicks,
     DateTime MeasuredAtUtc
-);
+)
+{
+    /// <summary>Legacy compatibility alias. This is host-arrival rate deviation, not a hardware clock measurement.</summary>
+    [Obsolete("Use HostArrivalRateDeviationPpm; this is not a hardware clock measurement.")]
+    public double? RealClockDriftPpm => HostArrivalRateDeviationPpm;
+}

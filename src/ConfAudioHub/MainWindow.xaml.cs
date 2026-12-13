@@ -106,6 +106,11 @@ public partial class MainWindow : Window
             MessageBox.Show(err, "多轨录音磁盘告警", MessageBoxButton.OK, MessageBoxImage.Warning);
         });
 
+        _engine.RecordingWarning += warn => Dispatcher.BeginInvoke(() =>
+        {
+            FooterStatusText.Text = $"⚠ 录音提示：{warn}";
+        });
+
         LoadSavedConfig();
         RefreshPresetsList();
         RefreshDeviceList();
@@ -139,6 +144,11 @@ public partial class MainWindow : Window
                 PrivateDiscussion_Click(this, new RoutedEventArgs());
             })
         );
+        var incompleteRecs = MultitrackRecorder.FindIncompleteSessions();
+        if (incompleteRecs.Count > 0)
+        {
+            FooterStatusText.Text = $"检测到 {incompleteRecs.Count} 份上次异常中断的录音会话（已自动保留已写盘的 WAV 分轨，可点击录音目录查看）。";
+        }
         if (!string.IsNullOrWhiteSpace(_hotkeyService.ConflictWarning))
             FooterStatusText.Text = _hotkeyService.ConflictWarning;
     }
@@ -667,7 +677,7 @@ public partial class MainWindow : Window
 
     private void OpenRecordingsFolder_Click(object sender, RoutedEventArgs e)
     {
-        string dir = _engine.LastRecordingDirectory ?? Path.Combine(AppContext.BaseDirectory, "Recordings");
+        string dir = _engine.LastRecordingDirectory ?? MultitrackRecorder.DefaultRecordingsBaseDir;
         Directory.CreateDirectory(dir);
         try
         {
@@ -755,15 +765,34 @@ public partial class MainWindow : Window
         }
         if (_engine.IsRunning)
         {
-            if (_engine.IsRecording)
+            bool isRoomSpeakerOnly = ReferenceEquals(sender, RoomSpkCombo);
+            if (!isRoomSpeakerOnly)
             {
+                string recHint = _engine.IsRecording ? "\n当前正在进行的多轨录音也会被停止并保存。" : string.Empty;
                 var res = MessageBox.Show(
-                    "更换虚拟声卡需要重启混音引擎，当前正在进行的多轨录音将被停止并保存。是否继续？",
-                    "确认切换虚拟声卡", MessageBoxButton.OKCancel, MessageBoxImage.Question);
-                if (res != MessageBoxResult.OK) return;
-                ResetRecordingButtonVisuals("已因切换虚拟声卡自动停止并保存");
+                    $"会议正在运行中，更换虚拟声卡通道需要重启混音引擎，会议音频将短暂中断约 1 秒。{recHint}\n\n是否确认切换？",
+                    "确认切换虚拟声卡", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+                if (res != MessageBoxResult.OK)
+                {
+                    _suppressReload = true;
+                    try
+                    {
+                        VirtualMicCombo.SelectedValue = _savedConfig.VirtualMicRenderDeviceId ?? string.Empty;
+                        VirtualSpkCombo.SelectedValue = _savedConfig.VirtualSpeakerCaptureDeviceId ?? string.Empty;
+                        UpdateDeviceAssignmentStates();
+                    }
+                    finally
+                    {
+                        _suppressReload = false;
+                    }
+                    return;
+                }
+                if (_engine.IsRecording)
+                    ResetRecordingButtonVisuals("已因切换虚拟声卡自动停止并保存");
             }
             ApplyAndPersistConfig();
+            if (isRoomSpeakerOnly)
+                FooterStatusText.Text = "现场音响 / 调音台输出已无缝热切换（会议音频未中断）。";
         }
     }
 
@@ -1042,22 +1071,22 @@ public partial class MainWindow : Window
             return;
         }
 
+        string liveWarning = _engine.IsRunning
+            ? "⚠ 注意：当前会议混音正在运行！执行完整声学校准将暂停会议音频约 3 秒并播放探测音" +
+              (_engine.IsRecording ? "，同时会停止并保存当前多轨录音" : "") + "。\n建议在会前空闲时执行。\n\n"
+            : string.Empty;
+
         var confirm = MessageBox.Show(
+            liveWarning +
             "即将开始约 3 秒的声学自动校准：\n\n" +
             "1. 前 1 秒请保持会议室安静（测环境底噪与最佳噪声门限）。\n" +
             "2. 随后音响或耳机将播放 0.2 秒探测音，测算声学延时与回声耦合度。\n" +
             "3. 测算结果将自动更新各通道配置并保存。\n\n是否立即开始？",
-            "声学自动校准", MessageBoxButton.OKCancel, MessageBoxImage.Question);
+            _engine.IsRunning ? "会议中断确认 — 声学自动校准" : "声学自动校准",
+            MessageBoxButton.OKCancel,
+            _engine.IsRunning ? MessageBoxImage.Warning : MessageBoxImage.Question);
 
         if (confirm != MessageBoxResult.OK) return;
-
-        if (_engine.IsRecording)
-        {
-            var recConfirm = MessageBox.Show(
-                "当前正在进行多轨录音，执行声学校准会暂停引擎并结束本次录音（已录内容会自动保存）。是否继续？",
-                "录音将被停止", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
-            if (recConfirm != MessageBoxResult.OK) return;
-        }
 
         bool wasRunning = _engine.IsRunning;
         if (wasRunning)
@@ -1180,8 +1209,8 @@ public partial class MainWindow : Window
                 }
                 else
                 {
-                    LanRemoteUrlText.Text = $"手机浏览器打开：{_lanRemote.DisplayUrl}";
-                    FooterStatusText.Text = $"手机遥控台已启动：{_lanRemote.DisplayUrl}";
+                    LanRemoteUrlText.Text = $"可信内网手机打开（128位口令）：{_lanRemote.DisplayUrl}";
+                    FooterStatusText.Text = $"手机遥控台已启动（HTTP 局域网模式，请仅在可信内网使用）：{_lanRemote.DisplayUrl}";
                 }
             }
             else

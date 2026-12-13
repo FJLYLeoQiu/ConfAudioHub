@@ -60,6 +60,7 @@ public sealed class AudioRoutingEngine : IDisposable
 
     public event Action? DevicesChanged;
     public event Action<string>? RecordingFaulted;
+    public event Action<string>? RecordingWarning;
 
     public bool IsRunning => _isRunning;
     public bool IsPreviewing => _isPreviewing;
@@ -80,6 +81,7 @@ public sealed class AudioRoutingEngine : IDisposable
         catch { }
 
         _recorder.RecordingFaulted += msg => RecordingFaulted?.Invoke(msg);
+        _recorder.RecordingWarning += msg => RecordingWarning?.Invoke(msg);
         _reconnectTimer = new Timer(_ => TryAutoReconnectDisconnectedChannels(), null, 1500, 1500);
     }
 
@@ -114,12 +116,11 @@ public sealed class AudioRoutingEngine : IDisposable
             if (!wasRunning)
                 return;
 
-            // Only restart the entire audio engine if a virtual bridge endpoint changed.
-            // Channel additions/removals and DSP parameter edits are hot-applied without dropping audio.
+            // Only restart the entire audio engine if a virtual sound card bridge endpoint changed.
+            // Room PA speaker changes are hot-swapped seamlessly without dropping meeting audio.
             bool bridgeChanged =
                 !string.Equals(oldConfig.VirtualMicRenderDeviceId, newConfig.VirtualMicRenderDeviceId, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(oldConfig.VirtualSpeakerCaptureDeviceId, newConfig.VirtualSpeakerCaptureDeviceId, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(oldConfig.RoomSpeakerRenderDeviceId, newConfig.RoomSpeakerRenderDeviceId, StringComparison.OrdinalIgnoreCase);
+                !string.Equals(oldConfig.VirtualSpeakerCaptureDeviceId, newConfig.VirtualSpeakerCaptureDeviceId, StringComparison.OrdinalIgnoreCase);
 
             if (bridgeChanged)
             {
@@ -127,6 +128,10 @@ public sealed class AudioRoutingEngine : IDisposable
             }
             else
             {
+                if (!string.Equals(oldConfig.RoomSpeakerRenderDeviceId ?? string.Empty, newConfig.RoomSpeakerRenderDeviceId ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                {
+                    HotSwapRoomSpeakerLocked(newConfig.RoomSpeakerRenderDeviceId);
+                }
                 HotSyncChannelsLocked(newConfig);
             }
         }
@@ -145,6 +150,20 @@ public sealed class AudioRoutingEngine : IDisposable
             _config.EnableDuganAutoMix = enableDuganAutoMix;
             _config.EnableGlobalDenoiser = enableGlobalDenoiser;
         }
+    }
+
+    private void HotSwapRoomSpeakerLocked(string? newRoomSpeakerDeviceId)
+    {
+        var oldOut = _roomSpeakerOut;
+        OutputEndpointRuntime? nextOut = null;
+        if (!string.IsNullOrWhiteSpace(newRoomSpeakerDeviceId))
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            nextOut = OutputEndpointRuntime.TryOpen(enumerator, newRoomSpeakerDeviceId);
+        }
+        _roomSpeakerOut = nextOut;
+        if (oldOut is not null)
+            _pendingDispose.Enqueue(oldOut);
     }
 
     private void HotSyncChannelsLocked(EngineConfig newConfig)
@@ -677,7 +696,9 @@ public sealed class AudioRoutingEngine : IDisposable
         double nextTickMs = 0.0;
 
         float[] remoteFrame = new float[FrameSamples];
+        float[] aecRefFrame = new float[FrameSamples];
         float[] confOutFrame = new float[FrameSamples];
+        float[] fullMixFrame = new float[FrameSamples];
         float[] headsetMixFrame = new float[FrameSamples];
         float[] silentFrame = new float[FrameSamples];
         var activeList = new List<ChannelRuntime>(16);
@@ -701,14 +722,24 @@ public sealed class AudioRoutingEngine : IDisposable
             foreach (var item in _channels.Values) activeList.Add(item);
             duganRmsInputs.Clear();
             bool globalDenoiser = _config.EnableGlobalDenoiser;
-            int activeSpeakerphoneCount = 0;
+            int speakerphonesPlayingRemote = 0;
             for (int i = 0; i < activeList.Count; i++)
             {
-                if (activeList[i].Config.Enabled && activeList[i].Config.DeviceRole == ChannelDeviceRole.Speakerphone)
-                    activeSpeakerphoneCount++;
+                var c = activeList[i];
+                if (c.Config.Enabled && c.Config.DeviceRole == ChannelDeviceRole.Speakerphone && c.Config.ReceiveConferenceAudio && c.Render is not null)
+                    speakerphonesPlayingRemote++;
             }
             var roomSpkOut = _roomSpeakerOut;
-            bool softwareAecNeeded = (_config.RoomSpeakerEnabled && roomSpkOut is not null && !roomSpkOut.IsFaulted) || activeSpeakerphoneCount >= 2;
+            bool roomPaPlaying = _config.RoomSpeakerEnabled && roomSpkOut is not null && !roomSpkOut.IsFaulted;
+            bool softwareAecNeeded = roomPaPlaying || speakerphonesPlayingRemote >= 2;
+            if (softwareAecNeeded)
+            {
+                float refScale = roomPaPlaying
+                    ? ChannelDsp.DbToLinear(_config.RoomSpeakerGainDb)
+                    : ChannelDsp.DbToLinear(_config.RemoteReturnGainDb);
+                for (int i = 0; i < FrameSamples; i++)
+                    aecRefFrame[i] = MathF.Tanh(remoteFrame[i] * refScale);
+            }
 
             foreach (var ch in activeList)
             {
@@ -725,7 +756,7 @@ public sealed class AudioRoutingEngine : IDisposable
                 {
                     if (_config.EnableSoftwareAec && softwareAecNeeded && ch.Config.DeviceRole == ChannelDeviceRole.Speakerphone)
                     {
-                        ch.Aec.ProcessInPlace(ch.WorkFrame, remoteFrame);
+                        ch.Aec.ProcessInPlace(ch.WorkFrame, aecRefFrame);
                     }
                     ch.Dsp.ProcessInPlace(
                         ch.WorkFrame,
@@ -795,7 +826,10 @@ public sealed class AudioRoutingEngine : IDisposable
 
             if (_recorder.IsRecording)
             {
+                for (int i = 0; i < FrameSamples; i++)
+                    fullMixFrame[i] = MathF.Tanh(confOutFrame[i] + remoteFrame[i]);
                 _recorder.WriteTrackFrame("__remote__", remoteFrame);
+                _recorder.WriteTrackFrame("__fullmix__", fullMixFrame);
                 _recorder.WriteTrackFrame("__master__", confOutFrame);
                 _recorder.UpdateVadState("__remote__", "远端参会人", _remoteInLevelDb > -45.0f);
             }
@@ -918,7 +952,7 @@ public sealed class AudioRoutingEngine : IDisposable
         public InputCaptureRuntime? Capture { get; private set; }
         public OutputEndpointRuntime? Render { get; private set; }
         public ChannelDsp Dsp { get; } = new(MasterSampleRate);
-        public AcousticEchoCanceller Aec { get; } = new(960);
+        public AcousticEchoCanceller Aec { get; } = new(1920);
         public float[] WorkFrame { get; } = new float[FrameSamples];
         public float LastDuganGain { get; set; } = 1.0f;
         public bool IsReconnecting { get; private set; }

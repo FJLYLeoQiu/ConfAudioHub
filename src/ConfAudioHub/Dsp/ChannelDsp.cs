@@ -2,7 +2,7 @@ namespace ConfAudioHub.Dsp;
 
 /// <summary>
 /// Per-channel real-time voice DSP chain:
-/// 80Hz High-Pass -> Input Gain -> Adaptive/RNNoise Denoiser -> Noise Gate (with hysteresis) -> Gentle AGC -> Soft Limiter.
+/// 80Hz High-Pass -> Input Gain -> Adaptive/RNNoise Denoiser -> Pre-AGC RMS Metering -> Noise Gate (with hysteresis) -> Gentle AGC -> Soft Limiter.
 /// </summary>
 public sealed class ChannelDsp : IDisposable
 {
@@ -17,6 +17,7 @@ public sealed class ChannelDsp : IDisposable
     private float _agcGain = 1.0f;
 
     public float LastRmsDb { get; private set; } = -90.0f;
+    public float LastPreAgcRms { get; private set; }
     public bool VoiceActive { get; private set; }
     public string DenoiserBackendName => _denoiser.BackendName;
 
@@ -32,6 +33,13 @@ public sealed class ChannelDsp : IDisposable
 
     public static float LinearToDb(float lin) =>
         lin <= 1e-6f ? -120.0f : 20.0f * MathF.Log10(lin);
+
+    public void ResetMeter()
+    {
+        LastRmsDb = -90.0f;
+        LastPreAgcRms = 0.0f;
+        VoiceActive = false;
+    }
 
     public void ProcessInPlace(
         Span<float> frame,
@@ -89,6 +97,9 @@ public sealed class ChannelDsp : IDisposable
 
         float targetGate = VoiceActive ? 1.0f : 0.06f;
         float gateCoeff = targetGate > _gateGain ? 0.35f : 0.08f;
+
+        // Expose pre-AGC, post-gate RMS so Dugan auto-mixer preserves true near/far acoustic separation
+        LastPreAgcRms = rms * targetGate;
 
         if (enableAgc && VoiceActive && rms > 1e-4f)
         {

@@ -242,7 +242,7 @@ async function refresh(){
     const r = await fetch('/api/status', { headers: authHeaders() });
     if (r.status === 401) { document.getElementById('hdr').textContent = '🔒 未授权：请使用电脑端带 token 的完整链接'; return; }
     const d = await r.json();
-    document.getElementById('hdr').textContent = (d.isRunning?'🟢 混音运行中':'⚪ 已停止') + ' · 接入 ' + d.channels.length + ' 路' + (d.isRecording?' · ⏺ 录制中':'');
+    document.getElementById('hdr').textContent = (d.isRunning?'🟢 混音运行中':'⚪ 已停止') + ' · 接入 ' + d.channels.length + ' 路' + (d.isPrivateDiscussion?' · 🔒 私聊中':'') + (d.isRecording?' · ⏺ 录制中':'');
     document.getElementById('list').innerHTML = d.channels.map(c =>
       `<div class="ch"><span>${c.isPrimarySpeaker?'🗣️ ':''}${c.label}</span><span class="pill ${c.voiceActive?'live':''}">${c.muted?'已静音':(c.voiceActive?'发言中':c.connectionState)}</span></div>`
     ).join('') || '<div class="sub">暂无接入通道</div>';

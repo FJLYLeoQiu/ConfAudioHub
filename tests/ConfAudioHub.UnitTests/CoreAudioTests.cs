@@ -36,6 +36,42 @@ public sealed class CoreAudioTests
     }
 
     [Fact]
+    public void DuganAutoMixer_PreAgcRmsPreservesNearFarSeparation()
+    {
+        using var nearDsp = new ChannelDsp(48000);
+        using var farDsp = new ChannelDsp(48000);
+        var mixer = new DuganAutoMixer();
+
+        var nearFrame = new float[480];
+        var farFrame = new float[480];
+
+        IReadOnlyDictionary<string, float>? gains = null;
+        for (int f = 0; f < 30; f++)
+        {
+            for (int i = 0; i < 480; i++)
+            {
+                float s = MathF.Sin(2f * MathF.PI * 440f * (f * 480 + i) / 48000f);
+                nearFrame[i] = s * 0.25f; // ~ -12 dBFS
+                farFrame[i] = s * 0.05f;  // ~ -26 dBFS (14 dB quieter crosstalk)
+            }
+
+            nearDsp.ProcessInPlace(nearFrame, 0f, -50f, enableHighPass: false, enableAgc: true, enableDenoiser: false);
+            farDsp.ProcessInPlace(farFrame, 0f, -50f, enableHighPass: false, enableAgc: true, enableDenoiser: false);
+
+            gains = mixer.ComputeGainsFromRms(
+                new (string, float, bool)[]
+                {
+                    ("near", nearDsp.LastPreAgcRms, true),
+                    ("far", farDsp.LastPreAgcRms, true)
+                },
+                autoMixEnabled: true);
+        }
+
+        Assert.True(gains!["near"] > 0.75f, $"Near mic should dominate Dugan gain (got {gains["near"]})");
+        Assert.True(gains["far"] < 0.25f, $"Far crosstalk mic should be attenuated (got {gains["far"]})");
+    }
+
+    [Fact]
     public void RingBuffer_NoFalseJitterDuringWarmup()
     {
         var rb = new DriftCompensatingRingBuffer(capacityPow2: 16384, targetFillSamples: 1920, sampleRate: 48000);
@@ -86,7 +122,7 @@ public sealed class CoreAudioTests
     }
 
     [Fact]
-    public void MultitrackRecorder_WritesManifestImmediatelyOnStartAndSavesTimelineOnStop()
+    public void MultitrackRecorder_WritesManifestImmediatelyOnStartAndFlushesAsyncQueueOnStop()
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), "ConfAudioHub_Tests_" + Guid.NewGuid().ToString("N")[..8]);
         try
@@ -96,6 +132,7 @@ public sealed class CoreAudioTests
 
             string manifestPath = Path.Combine(sessionDir, "session_manifest.json");
             string segmentsPath = Path.Combine(sessionDir, "speech_segments.json");
+            string trackPath = Path.Combine(sessionDir, "01_前排左.wav");
 
             // Crash-safe check: manifest and timeline file must exist BEFORE Stop() is called
             Assert.True(File.Exists(manifestPath));
@@ -103,13 +140,17 @@ public sealed class CoreAudioTests
 
             var frame = new float[480];
             Array.Fill(frame, 0.1f);
-            recorder.WriteTrackFrame("ch1", frame);
-            recorder.WriteTrackFrame("__master__", frame);
+            for (int i = 0; i < 10; i++)
+            {
+                recorder.WriteTrackFrame("ch1", frame);
+                recorder.WriteTrackFrame("__master__", frame);
+            }
 
             recorder.Stop();
             string manifestJson = File.ReadAllText(manifestPath);
             Assert.Contains("01_前排左.wav", manifestJson);
             Assert.DoesNotContain("in-progress", manifestJson);
+            Assert.True(new FileInfo(trackPath).Length > 44 + 4800, "Async writer should flush all queued PCM frames before Stop() returns");
         }
         finally
         {

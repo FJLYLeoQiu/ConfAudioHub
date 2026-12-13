@@ -67,6 +67,16 @@ public sealed class PresetEntry
     public EngineConfig Config { get; set; } = new();
 }
 
+public sealed record EngineStartReport(
+    bool VirtualMicReady,
+    bool VirtualSpeakerConfigured,
+    bool VirtualSpeakerReady,
+    bool RoomSpeakerConfigured,
+    bool RoomSpeakerReady,
+    int ActiveChannelsReady,
+    int ActiveChannelsRequested
+);
+
 public sealed record ChannelTelemetry(
     string ChannelId,
     string Label,
@@ -95,5 +105,7 @@ public sealed record EngineTelemetry(
     float RemoteInLevelDb,
     float RoomSpeakerOutLevelDb,
     float RemoteDuckingGainDb,
-    List<ChannelTelemetry> Channels
+    List<ChannelTelemetry> Channels,
+    bool IsPrivateDiscussion = false,
+    string? BridgeHealthWarning = null
 );

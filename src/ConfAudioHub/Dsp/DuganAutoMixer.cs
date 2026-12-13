@@ -1,7 +1,7 @@
 namespace ConfAudioHub.Dsp;
 
 /// <summary>
-/// Dugan-style Gain-Sharing Auto-Mixer (v0.6.0 zero-GC hot path).
+/// Dugan-style Gain-Sharing Auto-Mixer (v0.6.0 zero-GC hot path + pre-AGC RMS support).
 /// Keeps total open-mic gain normalized to unity across active channels so multiple
 /// speakerphones/headsets in the same room do not suffer from comb filtering or room crosstalk buildup.
 /// </summary>
@@ -11,6 +11,7 @@ public sealed class DuganAutoMixer
     private readonly Dictionary<string, float> _smoothedGain = new();
     private readonly Dictionary<string, float> _resultCache = new();
     private readonly Dictionary<string, float> _currentEnergiesCache = new();
+    private readonly List<(string ChannelId, float Rms, bool Enabled)> _rmsScratch = new(16);
 
     private const float EnergyFloor = 1e-5f;
     private const float AttackCoeff = 0.35f;
@@ -18,6 +19,29 @@ public sealed class DuganAutoMixer
 
     public IReadOnlyDictionary<string, float> ComputeGains(
         IReadOnlyList<(string ChannelId, float[] Frame, bool Enabled)> activeChannels,
+        bool autoMixEnabled)
+    {
+        _rmsScratch.Clear();
+        for (int c = 0; c < activeChannels.Count; c++)
+        {
+            var ch = activeChannels[c];
+            float rms = 0.0f;
+            if (ch.Enabled && ch.Frame.Length > 0)
+            {
+                float sumSq = 0.0f;
+                var frame = ch.Frame;
+                for (int i = 0; i < frame.Length; i++)
+                    sumSq += frame[i] * frame[i];
+                rms = MathF.Sqrt(sumSq / frame.Length);
+            }
+            _rmsScratch.Add((ch.ChannelId, rms, ch.Enabled));
+        }
+
+        return ComputeGainsFromRms(_rmsScratch, autoMixEnabled);
+    }
+
+    public IReadOnlyDictionary<string, float> ComputeGainsFromRms(
+        IReadOnlyList<(string ChannelId, float Rms, bool Enabled)> activeChannels,
         bool autoMixEnabled)
     {
         _resultCache.Clear();
@@ -42,15 +66,7 @@ public sealed class DuganAutoMixer
         for (int c = 0; c < activeChannels.Count; c++)
         {
             var ch = activeChannels[c];
-            float rms = 0.0f;
-            if (ch.Enabled && ch.Frame.Length > 0)
-            {
-                float sumSq = 0.0f;
-                var frame = ch.Frame;
-                for (int i = 0; i < frame.Length; i++)
-                    sumSq += frame[i] * frame[i];
-                rms = MathF.Sqrt(sumSq / frame.Length);
-            }
+            float rms = ch.Enabled ? Math.Max(0.0f, ch.Rms) : 0.0f;
 
             float prevE = _smoothedEnergy.GetValueOrDefault(ch.ChannelId, EnergyFloor);
             float coeff = rms > prevE ? AttackCoeff : ReleaseCoeff;

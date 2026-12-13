@@ -43,6 +43,7 @@ public sealed class DriftCompensatingRingBuffer
     private long _lastWriteTimestampTicks;
     private long _firstWriteSampleCount;
     private long _totalSamplesWritten;
+    private long _arrivalSnapshotSequence;
 
     public int SampleRate => _sampleRate;
     public double CurrentResampleRatio { get; private set; } = 1.0;
@@ -53,6 +54,42 @@ public sealed class DriftCompensatingRingBuffer
     public long LastWriteTimestampTicks => Interlocked.Read(ref _lastWriteTimestampTicks);
     public long TotalSamplesWritten => Interlocked.Read(ref _totalSamplesWritten);
     public long SamplesSinceFirstWrite => Math.Max(0, Interlocked.Read(ref _totalSamplesWritten) - Interlocked.Read(ref _firstWriteSampleCount));
+
+    /// <summary>
+    /// Reads first/last host-arrival timestamps and the corresponding sample interval as one
+    /// version-validated snapshot. Returns false rather than exposing mixed counters during a write/reset.
+    /// </summary>
+    public bool TryGetArrivalRateSnapshot(out long firstTimestampTicks, out long lastTimestampTicks, out long samplesSinceFirstWrite)
+    {
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            long v1 = Volatile.Read(ref _arrivalSnapshotSequence);
+            if ((v1 & 1) != 0)
+            {
+                Thread.SpinWait(4);
+                continue;
+            }
+
+            long first = Interlocked.Read(ref _firstWriteTimestampTicks);
+            long last = Interlocked.Read(ref _lastWriteTimestampTicks);
+            long total = Interlocked.Read(ref _totalSamplesWritten);
+            long firstCount = Interlocked.Read(ref _firstWriteSampleCount);
+            long v2 = Volatile.Read(ref _arrivalSnapshotSequence);
+            if (v1 == v2)
+            {
+                firstTimestampTicks = first;
+                lastTimestampTicks = last;
+                samplesSinceFirstWrite = Math.Max(0, total - firstCount);
+                return true;
+            }
+        }
+
+        firstTimestampTicks = 0;
+        lastTimestampTicks = 0;
+        samplesSinceFirstWrite = 0;
+        return false;
+    }
+
     public long UnderrunCount => Interlocked.Read(ref _underrunCount);
     public long OverflowCount => Interlocked.Read(ref _overflowCount);
     public long BufferDiscontinuityEvents => UnderrunCount + OverflowCount;
@@ -96,10 +133,12 @@ public sealed class DriftCompensatingRingBuffer
             _jitterWindowStartTicks = 0;
             Interlocked.Exchange(ref _lastJitterTicks, 0);
             Volatile.Write(ref _jitterEventsInWindow, 0);
+            Interlocked.Increment(ref _arrivalSnapshotSequence); // odd: arrival counters resetting
             Interlocked.Exchange(ref _firstWriteTimestampTicks, 0);
             Interlocked.Exchange(ref _lastWriteTimestampTicks, 0);
             Interlocked.Exchange(ref _firstWriteSampleCount, 0);
             Interlocked.Exchange(ref _totalSamplesWritten, 0);
+            Interlocked.Increment(ref _arrivalSnapshotSequence); // even: reset committed
         }
     }
 
@@ -127,15 +166,17 @@ public sealed class DriftCompensatingRingBuffer
         if (samples.Length == 0) return;
 
         long nowTicks = Stopwatch.GetTimestamp();
-        if (Interlocked.CompareExchange(ref _firstWriteTimestampTicks, nowTicks, 0) == 0)
-        {
-            Interlocked.Exchange(ref _firstWriteSampleCount, samples.Length);
-        }
-        Interlocked.Exchange(ref _lastWriteTimestampTicks, nowTicks);
-        Interlocked.Add(ref _totalSamplesWritten, samples.Length);
 
         lock (_sync)
         {
+            // Publish host-arrival counters as one coherent observation to the clock monitor.
+            Interlocked.Increment(ref _arrivalSnapshotSequence); // odd: write in progress
+            if (Interlocked.CompareExchange(ref _firstWriteTimestampTicks, nowTicks, 0) == 0)
+                Interlocked.Exchange(ref _firstWriteSampleCount, samples.Length);
+            Interlocked.Exchange(ref _lastWriteTimestampTicks, nowTicks);
+            Interlocked.Add(ref _totalSamplesWritten, samples.Length);
+            Interlocked.Increment(ref _arrivalSnapshotSequence); // even: committed
+
             bool overflowed = false;
             for (int i = 0; i < samples.Length; i++)
             {

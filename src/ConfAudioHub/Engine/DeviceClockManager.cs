@@ -59,7 +59,7 @@ public sealed class DeviceClockManager
             Volatile.Write(ref _seq, current + 2);
         }
 
-        public ClockSnapshotState ReadConsistent()
+        public bool TryReadConsistent(out ClockSnapshotState snapshot)
         {
             for (int attempt = 0; attempt < 64; attempt++)
             {
@@ -74,10 +74,15 @@ public sealed class DeviceClockManager
                 Thread.MemoryBarrier();
                 long v2 = Volatile.Read(ref _seq);
                 if (v1 == v2)
-                    return copy;
+                {
+                    snapshot = copy;
+                    return true;
+                }
             }
-            // A failed validation must never leak a possibly torn multi-field struct.
-            return default;
+
+            // Never expose an unvalidated struct. Callers treat this as a transient read failure.
+            snapshot = default;
+            return false;
         }
     }
 
@@ -229,9 +234,9 @@ public sealed class DeviceClockManager
 
     public bool TryGetMetrics(string channelId, out DeviceClockMetrics metrics)
     {
-        if (_states.TryGetValue(channelId, out var state))
+        if (_states.TryGetValue(channelId, out var state) && state.TryReadConsistent(out var snapshot))
         {
-            metrics = Materialize(channelId, state.ReadConsistent());
+            metrics = Materialize(channelId, snapshot);
             return true;
         }
 
@@ -244,7 +249,10 @@ public sealed class DeviceClockManager
     {
         var list = new List<DeviceClockMetrics>(_states.Count);
         foreach (var (id, state) in _states)
-            list.Add(Materialize(id, state.ReadConsistent()));
+        {
+            if (state.TryReadConsistent(out var snapshot))
+                list.Add(Materialize(id, snapshot));
+        }
         return list;
     }
 

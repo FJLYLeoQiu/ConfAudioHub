@@ -48,10 +48,13 @@ public partial class MainWindow : Window
     private readonly AudioRoutingEngine _engine = new();
     private readonly PresetManager _presetManager = new();
     private readonly DispatcherTimer _telemetryTimer;
-    private readonly string _configPath = Path.Combine(AppContext.BaseDirectory, "config.json");
+    private readonly string _configPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "ConfAudioHub",
+        "config.json");
+    private readonly string _legacyConfigPath = Path.Combine(AppContext.BaseDirectory, "config.json");
 
     private readonly List<ChannelRowViewModel> _allChannels = new();
-    private readonly Dictionary<string, (bool SendToConf, bool SendToIntercom)> _prePrivateState = new();
 
     private SystemTrayService? _trayService;
     private GlobalHotkeyService? _hotkeyService;
@@ -94,6 +97,15 @@ public partial class MainWindow : Window
             FooterStatusText.Text = "检测到系统音频设备变更：正在自动保活重连已接入通道（未接入设备可点「刷新」更新列表）。";
         });
 
+        _engine.RecordingFaulted += err => Dispatcher.BeginInvoke(() =>
+        {
+            RecordBtn.Content = "⏺ 开始分轨录制";
+            RecordBtn.Background = RecordIdleBg;
+            RecordingStatusText.Text = "⚠ 录制已异常中止（通话不受影响）";
+            FooterStatusText.Text = err;
+            MessageBox.Show(err, "多轨录音磁盘告警", MessageBoxButton.OK, MessageBoxImage.Warning);
+        });
+
         LoadSavedConfig();
         RefreshPresetsList();
         RefreshDeviceList();
@@ -127,6 +139,8 @@ public partial class MainWindow : Window
                 PrivateDiscussion_Click(this, new RoutedEventArgs());
             })
         );
+        if (!string.IsNullOrWhiteSpace(_hotkeyService.ConflictWarning))
+            FooterStatusText.Text = _hotkeyService.ConflictWarning;
     }
 
     private void MinimizeWindow_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
@@ -144,7 +158,7 @@ public partial class MainWindow : Window
         WindowRootBorder.Padding = WindowState == WindowState.Maximized ? new Thickness(6) : new Thickness(0);
     }
 
-    private void RestoreFromTray()
+    public void RestoreFromTray()
     {
         Show();
         WindowState = WindowState.Normal;
@@ -168,10 +182,13 @@ public partial class MainWindow : Window
 
     private void LoadSavedConfig()
     {
-        if (!File.Exists(_configPath)) return;
+        string pathToRead = File.Exists(_configPath)
+            ? _configPath
+            : (File.Exists(_legacyConfigPath) ? _legacyConfigPath : string.Empty);
+        if (string.IsNullOrEmpty(pathToRead)) return;
         try
         {
-            var cfg = JsonSerializer.Deserialize<EngineConfig>(File.ReadAllText(_configPath), JsonOpts);
+            var cfg = JsonSerializer.Deserialize<EngineConfig>(File.ReadAllText(pathToRead), JsonOpts);
             if (cfg is not null)
                 _savedConfig = cfg;
         }
@@ -182,7 +199,11 @@ public partial class MainWindow : Window
     {
         try
         {
-            File.WriteAllText(_configPath, JsonSerializer.Serialize(cfg, JsonOpts));
+            string? dir = Path.GetDirectoryName(_configPath);
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+            string tmp = _configPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(cfg, JsonOpts));
+            File.Move(tmp, _configPath, overwrite: true);
         }
         catch { }
     }
@@ -236,33 +257,81 @@ public partial class MainWindow : Window
             RoomSpkGainSlider.Value = _savedConfig.RoomSpeakerGainDb;
             RoomSpkGainText.Text = $"{_savedConfig.RoomSpeakerGainDb:+0;-0;0} dB";
 
-            var savedByCaptureId = _savedConfig.Channels
+            var savedChannels = _savedConfig.Channels
                 .Where(c => !string.IsNullOrWhiteSpace(c.CaptureDeviceId))
-                .GroupBy(c => c.CaptureDeviceId)
-                .ToDictionary(g => g.Key, g => g.First());
+                .ToList();
+            var matchedSavedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             _allChannels.Clear();
             foreach (var cap in captures)
             {
-                string chId = savedByCaptureId.TryGetValue(cap.Id, out var prev)
-                    ? prev.ChannelId
-                    : Guid.NewGuid().ToString("N")[..8];
+                InputChannelConfig? prev = savedChannels.FirstOrDefault(c =>
+                    !matchedSavedIds.Contains(c.ChannelId) &&
+                    string.Equals(c.CaptureDeviceId, cap.Id, StringComparison.OrdinalIgnoreCase));
+
+                if (prev is null && !string.IsNullOrWhiteSpace(cap.ContainerId))
+                {
+                    prev = savedChannels.FirstOrDefault(c =>
+                        !matchedSavedIds.Contains(c.ChannelId) &&
+                        !string.IsNullOrWhiteSpace(c.ContainerId) &&
+                        string.Equals(c.ContainerId, cap.ContainerId, StringComparison.OrdinalIgnoreCase));
+                }
+
+                if (prev is null && !string.IsNullOrWhiteSpace(cap.HardwareSlot))
+                {
+                    prev = savedChannels.FirstOrDefault(c =>
+                        !matchedSavedIds.Contains(c.ChannelId) &&
+                        !string.IsNullOrWhiteSpace(c.HardwareSlot) &&
+                        string.Equals(c.HardwareSlot, cap.HardwareSlot, StringComparison.OrdinalIgnoreCase));
+                }
+
+                string chId;
+                if (prev is not null)
+                {
+                    matchedSavedIds.Add(prev.ChannelId);
+                    chId = prev.ChannelId;
+                }
+                else
+                {
+                    chId = Guid.NewGuid().ToString("N")[..8];
+                }
 
                 var row = new ChannelRowViewModel(chId, cap);
                 if (prev is not null)
                 {
                     row.ApplySavedConfig(prev);
                 }
-                else if (!string.IsNullOrWhiteSpace(cap.ContainerId))
+                else
                 {
-                    // Auto-pair Capture & Render on the exact same USB Bluetooth Dongle via ContainerId
-                    var matchingRender = renders.FirstOrDefault(r =>
-                        !string.IsNullOrWhiteSpace(r.ContainerId) &&
-                        r.ContainerId.Equals(cap.ContainerId, StringComparison.OrdinalIgnoreCase));
-                    if (matchingRender is not null)
-                        row.PairedRenderDeviceId = matchingRender.Id;
+                    row.DeviceRole = InferDefaultDeviceRole(cap.Name);
+                    if (!string.IsNullOrWhiteSpace(cap.ContainerId))
+                    {
+                        // Auto-pair Capture & Render on the exact same USB Bluetooth Dongle via ContainerId
+                        var matchingRender = renders.FirstOrDefault(r =>
+                            !string.IsNullOrWhiteSpace(r.ContainerId) &&
+                            r.ContainerId.Equals(cap.ContainerId, StringComparison.OrdinalIgnoreCase));
+                        if (matchingRender is not null)
+                            row.PairedRenderDeviceId = matchingRender.Id;
+                    }
                 }
 
+                row.LiveParamChanged += OnRowLiveParamChanged;
+                row.SelectionChanged += OnRowSelectionChanged;
+                _allChannels.Add(row);
+            }
+
+            // Preserve previously enabled channels that are temporarily offline so "刷新" never wipes their names/gains
+            foreach (var offline in savedChannels.Where(c => c.Enabled && !matchedSavedIds.Contains(c.ChannelId)))
+            {
+                var placeholderDto = new AudioDeviceDto(
+                    offline.CaptureDeviceId,
+                    string.IsNullOrWhiteSpace(offline.Label) ? "离线设备" : offline.Label,
+                    "Capture",
+                    false,
+                    offline.HardwareSlot,
+                    offline.ContainerId);
+                var row = new ChannelRowViewModel(offline.ChannelId, placeholderDto);
+                row.ApplySavedConfig(offline);
                 row.LiveParamChanged += OnRowLiveParamChanged;
                 row.SelectionChanged += OnRowSelectionChanged;
                 _allChannels.Add(row);
@@ -581,11 +650,18 @@ public partial class MainWindow : Window
         }
         else
         {
-            string dir = _engine.StartRecording();
-            RecordBtn.Content = "⏹ 停止录制";
-            RecordBtn.Background = DangerBg;
-            RecordingStatusText.Text = "录制中 00:00:00";
-            FooterStatusText.Text = $"正在多轨分角色录制到：{dir}";
+            try
+            {
+                string dir = _engine.StartRecording();
+                RecordBtn.Content = "⏹ 停止录制";
+                RecordBtn.Background = DangerBg;
+                RecordingStatusText.Text = "录制中 00:00:00";
+                FooterStatusText.Text = $"正在多轨分角色录制到：{dir}";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "无法开始录制", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
     }
 
@@ -641,11 +717,54 @@ public partial class MainWindow : Window
         BridgeDrawer.Visibility = BridgeDrawerToggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private bool HasVirtualCableLoopbackConflict(out string reason)
+    {
+        reason = string.Empty;
+        string micId = VirtualMicCombo.SelectedValue as string ?? string.Empty;
+        string spkId = VirtualSpkCombo.SelectedValue as string ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(micId) || string.IsNullOrWhiteSpace(spkId)) return false;
+
+        var micOpt = RenderDeviceOptions.FirstOrDefault(o => !o.IsEmptyOption && o.Id == micId);
+        var spkOpt = CaptureDeviceOptions.FirstOrDefault(o => !o.IsEmptyOption && o.Id == spkId);
+        if (micOpt is null || spkOpt is null) return false;
+
+        string expectedPairedCapture = ResolvePairedMeetingInputName(micOpt.RawName);
+        if (!string.IsNullOrWhiteSpace(expectedPairedCapture) &&
+            string.Equals(expectedPairedCapture, spkOpt.RawName, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = $"虚拟麦克风写入（{micOpt.RawName}）与远端会议回传（{spkOpt.RawName}）属于同一根虚拟声卡线，会产生严重回声自激！\n\n请将远端会议回传改选为第二根虚拟线（如 CABLE-B Output）或留空。";
+            return true;
+        }
+        return false;
+    }
+
+    private void ResetRecordingButtonVisuals(string statusMsg)
+    {
+        RecordBtn.Content = "⏺ 开始分轨录制";
+        RecordBtn.Background = RecordIdleBg;
+        RecordingStatusText.Text = statusMsg;
+    }
+
     private void BridgeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressReload) return;
         UpdateDeviceAssignmentStates();
-        if (_engine.IsRunning) ApplyAndPersistConfig();
+        if (HasVirtualCableLoopbackConflict(out string loopReason))
+        {
+            MessageBox.Show(loopReason, "虚拟声卡回环告警", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        if (_engine.IsRunning)
+        {
+            if (_engine.IsRecording)
+            {
+                var res = MessageBox.Show(
+                    "更换虚拟声卡需要重启混音引擎，当前正在进行的多轨录音将被停止并保存。是否继续？",
+                    "确认切换虚拟声卡", MessageBoxButton.OKCancel, MessageBoxImage.Question);
+                if (res != MessageBoxResult.OK) return;
+                ResetRecordingButtonVisuals("已因切换虚拟声卡自动停止并保存");
+            }
+            ApplyAndPersistConfig();
+        }
     }
 
     private void CopyMeetingMicName_Click(object sender, RoutedEventArgs e)
@@ -663,7 +782,16 @@ public partial class MainWindow : Window
     private void AddChannel_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button btn && btn.Tag is ChannelRowViewModel row)
+        {
+            if (row.IsLikelyVirtualCable)
+            {
+                var confirm = MessageBox.Show(
+                    $"「{row.DeviceName}」是虚拟声卡通道，将其作为麦克风接入混音容易导致回环啸叫！\n\n确定要强行接入吗？",
+                    "防止虚拟声卡回环", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+                if (confirm != MessageBoxResult.OK) return;
+            }
             row.IsSelectedForVirtualMic = true;
+        }
     }
 
     private void RemoveChannel_Click(object sender, RoutedEventArgs e)
@@ -753,11 +881,35 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (HasVirtualCableLoopbackConflict(out string loopReason))
+        {
+            BridgeDrawerToggle.IsChecked = true;
+            MessageBox.Show(loopReason, "虚拟声卡回环拦截", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
         _savedConfig = cfg;
         PersistConfig(cfg);
         _engine.UpdateConfig(cfg);
-        _engine.Start();
+        var startReport = _engine.Start();
         UpdateRunningVisuals(_engine.IsRunning);
+
+        var startWarnings = new List<string>();
+        if (!startReport.VirtualMicReady)
+            startWarnings.Add("• 虚拟声卡写入通道（CABLE Input）打开失败，腾讯会议将听不到声音。");
+        if (startReport.VirtualSpeakerConfigured && !startReport.VirtualSpeakerReady)
+            startWarnings.Add("• 远端会议回传通道（CABLE-B Output）打开失败，听筒将听不到线上发言。");
+        if (startReport.RoomSpeakerConfigured && cfg.RoomSpeakerEnabled && !startReport.RoomSpeakerReady)
+            startWarnings.Add("• 现场调音台 / 3.5mm 耳机口打开失败，后台将持续尝试重连。");
+        if (startReport.ActiveChannelsReady < startReport.ActiveChannelsRequested)
+            startWarnings.Add($"• 有 {startReport.ActiveChannelsRequested - startReport.ActiveChannelsReady} 路麦克风未就绪，后台每 1.5 秒自动重连。");
+
+        if (startWarnings.Count > 0)
+        {
+            MessageBox.Show(
+                "混音引擎已启动，但以下端点打开失败（后台会自动重连）：\n\n" + string.Join("\n", startWarnings),
+                "音频端点告警", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private void RoomSpkLive_Changed(object sender, RoutedEventArgs e)
@@ -778,16 +930,41 @@ public partial class MainWindow : Window
         _engine.SetRoomSpeakerLive(RoomSpkEnabledToggle.IsChecked == true, db);
     }
 
+    private static ChannelDeviceRole InferDefaultDeviceRole(string deviceName)
+    {
+        if (string.IsNullOrWhiteSpace(deviceName))
+            return ChannelDeviceRole.Speakerphone;
+        bool isSpeakerphone =
+            deviceName.Contains("Speak", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Speakerphone", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("全向", StringComparison.OrdinalIgnoreCase);
+        if (isSpeakerphone)
+            return ChannelDeviceRole.Speakerphone;
+
+        bool isHeadset =
+            deviceName.Contains("耳机", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Headset", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Hands-Free", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Ear", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("Buds", StringComparison.OrdinalIgnoreCase) ||
+            deviceName.Contains("AirPods", StringComparison.OrdinalIgnoreCase);
+        return isHeadset ? ChannelDeviceRole.InEarHeadset : ChannelDeviceRole.Speakerphone;
+    }
+
     private void DuganCheckBox_Changed(object sender, RoutedEventArgs e)
     {
-        if (_suppressReload) return;
-        if (_engine.IsRunning) ApplyAndPersistConfig();
+        if (_suppressReload || DenoiserCheckBox is null) return;
+        _engine.SetDspFlagsLive(DuganCheckBox.IsChecked == true, DenoiserCheckBox.IsChecked == true);
+        _savedConfig = BuildConfigFromUi();
+        PersistConfig(_savedConfig);
     }
 
     private void DenoiserCheckBox_Changed(object sender, RoutedEventArgs e)
     {
-        if (_suppressReload) return;
-        if (_engine.IsRunning) ApplyAndPersistConfig();
+        if (_suppressReload || DuganCheckBox is null) return;
+        _engine.SetDspFlagsLive(DuganCheckBox.IsChecked == true, DenoiserCheckBox.IsChecked == true);
+        _savedConfig = BuildConfigFromUi();
+        PersistConfig(_savedConfig);
     }
 
     private void RemoteDuckingCheckBox_Changed(object sender, RoutedEventArgs e)
@@ -801,36 +978,18 @@ public partial class MainWindow : Window
     private void PrivateDiscussion_Click(object sender, RoutedEventArgs e)
     {
         bool enteringPrivate = PrivateDiscussionBtn.IsChecked == true;
+        _engine.SetPrivateDiscussion(enteringPrivate);
         if (enteringPrivate)
         {
-            _prePrivateState.Clear();
-            foreach (var ch in ActiveChannels)
-            {
-                _prePrivateState[ch.ChannelId] = (ch.SendToConference, ch.SendToLocalIntercom);
-                ch.SendToConference = false;
-                ch.SendToLocalIntercom = true;
-            }
             PrivateDiscussionBtn.Content = "🔓 结束私聊（恢复上麦）";
             _trayService?.UpdateState(TrayVisualState.PrivateDiscussion, ActiveChannels.Count);
-            FooterStatusText.Text = "已进入「本地私下讨论」模式：远端会议听不到本地发言，仅同房间蓝牙耳机对讲。";
+            FooterStatusText.Text = "已进入「本地私下讨论」模式（引擎全局拦截）：远端与分轨录音均已静音，切换场景或新接麦也不会泄密。";
         }
         else
         {
-            foreach (var ch in ActiveChannels)
-            {
-                if (_prePrivateState.TryGetValue(ch.ChannelId, out var prev))
-                {
-                    ch.SendToConference = prev.SendToConf;
-                    ch.SendToLocalIntercom = prev.SendToIntercom;
-                }
-                else
-                {
-                    ch.SendToConference = true;
-                }
-            }
             PrivateDiscussionBtn.Content = "🔒 本地私下讨论 (Ctrl+Alt+P)";
             _trayService?.UpdateState(_engine.IsRunning ? TrayVisualState.Running : TrayVisualState.Stopped, ActiveChannels.Count);
-            FooterStatusText.Text = "已恢复会议上麦发言。";
+            FooterStatusText.Text = "已结束私聊，恢复会议上麦发言与分轨录音。";
         }
     }
 
@@ -892,8 +1051,22 @@ public partial class MainWindow : Window
 
         if (confirm != MessageBoxResult.OK) return;
 
+        if (_engine.IsRecording)
+        {
+            var recConfirm = MessageBox.Show(
+                "当前正在进行多轨录音，执行声学校准会暂停引擎并结束本次录音（已录内容会自动保存）。是否继续？",
+                "录音将被停止", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+            if (recConfirm != MessageBoxResult.OK) return;
+        }
+
         bool wasRunning = _engine.IsRunning;
-        if (wasRunning) _engine.Stop();
+        if (wasRunning)
+        {
+            bool wasRecording = _engine.IsRecording;
+            _engine.Stop();
+            if (wasRecording)
+                ResetRecordingButtonVisuals("已因声学校准自动停止并保存");
+        }
         if (_engine.IsPreviewing)
         {
             _engine.StopPreviewMeters();
@@ -1000,8 +1173,16 @@ public partial class MainWindow : Window
             if (_lanRemote.Start(5188))
             {
                 LanRemoteToggle.Content = "运行中";
-                LanRemoteUrlText.Text = $"手机浏览器打开：{_lanRemote.DisplayUrl}";
-                FooterStatusText.Text = $"手机遥控台已启动：{_lanRemote.DisplayUrl}";
+                if (_lanRemote.IsLocalhostOnly)
+                {
+                    LanRemoteUrlText.Text = $"仅本机可访问（手机访问请用管理员启动）：{_lanRemote.DisplayUrl}";
+                    FooterStatusText.Text = $"遥控台已启动（仅限本机，非管理员权限无法监听局域网）：{_lanRemote.DisplayUrl}";
+                }
+                else
+                {
+                    LanRemoteUrlText.Text = $"手机浏览器打开：{_lanRemote.DisplayUrl}";
+                    FooterStatusText.Text = $"手机遥控台已启动：{_lanRemote.DisplayUrl}";
+                }
             }
             else
             {
@@ -1122,8 +1303,12 @@ public partial class MainWindow : Window
                 _lastCpuTime = cpuTime;
 
                 double memMb = _currentProcess.WorkingSet64 / (1024.0 * 1024.0);
-                string modeTxt = t.IsRunning ? "运行正常" : (t.IsPreviewing ? "试麦中" : "待机");
-                FooterStateDot.Fill = t.IsRunning ? LedGreen : (t.IsPreviewing ? PreviewFg : PerfDotIdle);
+                string modeTxt = !string.IsNullOrWhiteSpace(t.BridgeHealthWarning)
+                    ? $"⚠ {t.BridgeHealthWarning}"
+                    : (t.IsRunning ? (t.IsPrivateDiscussion ? "🔒 私聊中" : "运行正常") : (t.IsPreviewing ? "试麦中" : "待机"));
+                FooterStateDot.Fill = !string.IsNullOrWhiteSpace(t.BridgeHealthWarning)
+                    ? LedRed
+                    : (t.IsRunning ? (t.IsPrivateDiscussion ? LedAmber : LedGreen) : (t.IsPreviewing ? PreviewFg : PerfDotIdle));
                 FooterPerfText.Text = $"{modeTxt}  |  {ActiveChannels.Count} 路接入  |  48kHz / 10ms  |  CPU {cpuPct:0.0}%  |  内存 {memMb:0.0} MB";
             }
             catch { }

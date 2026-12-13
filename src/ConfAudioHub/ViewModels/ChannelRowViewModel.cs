@@ -394,6 +394,8 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
         Label = string.IsNullOrWhiteSpace(Label) ? DeviceName : Label,
         CaptureDeviceId = CaptureDeviceId,
         PairedRenderDeviceId = string.IsNullOrWhiteSpace(PairedRenderDeviceId) ? null : PairedRenderDeviceId,
+        HardwareSlot = HardwareSlot,
+        ContainerId = ContainerId,
         Enabled = IsSelectedForVirtualMic,
         Muted = Muted,
         SendToConference = SendToConference,

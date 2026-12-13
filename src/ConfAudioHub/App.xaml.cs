@@ -1,4 +1,5 @@
 using System.IO;
+using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
 
@@ -6,11 +7,72 @@ namespace ConfAudioHub;
 
 public partial class App : Application
 {
+    private const string SingleInstanceMutexName = @"Local\ConfAudioHub_SingleInstance_Mutex";
+    private const string ActivateEventName = @"Local\ConfAudioHub_ActivateWindow_Event";
+
+    private Mutex? _instanceMutex;
+    private EventWaitHandle? _activateEvent;
+    private CancellationTokenSource? _activateCts;
+
     protected override void OnStartup(StartupEventArgs e)
     {
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
+
+        _instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
+        if (!createdNew)
+        {
+            try
+            {
+                using var existingEvent = EventWaitHandle.OpenExisting(ActivateEventName);
+                existingEvent.Set();
+            }
+            catch { }
+
+            _instanceMutex.Dispose();
+            _instanceMutex = null;
+            Shutdown();
+            return;
+        }
+
+        _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
+        _activateCts = new CancellationTokenSource();
+        var ct = _activateCts.Token;
+        var waitThread = new Thread(() =>
+        {
+            var handles = new WaitHandle[] { _activateEvent, ct.WaitHandle };
+            while (!ct.IsCancellationRequested)
+            {
+                int idx = WaitHandle.WaitAny(handles);
+                if (idx != 0 || ct.IsCancellationRequested) break;
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (MainWindow is MainWindow mw)
+                        mw.RestoreFromTray();
+                });
+            }
+        })
+        {
+            Name = "ConfAudioHub-SingleInstanceListener",
+            IsBackground = true
+        };
+        waitThread.Start();
+
         base.OnStartup(e);
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        try { _activateCts?.Cancel(); } catch { }
+        try { _activateEvent?.Dispose(); } catch { }
+        try { _activateCts?.Dispose(); } catch { }
+        if (_instanceMutex is not null)
+        {
+            try { _instanceMutex.ReleaseMutex(); } catch { }
+            _instanceMutex.Dispose();
+            _instanceMutex = null;
+        }
+        base.OnExit(e);
     }
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)

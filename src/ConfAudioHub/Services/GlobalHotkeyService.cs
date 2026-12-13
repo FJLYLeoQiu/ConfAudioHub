@@ -31,7 +31,10 @@ public sealed class GlobalHotkeyService : IDisposable
     private readonly Action _onMuteAll;
     private readonly Action _onPrivateDiscussion;
 
-    public bool IsRegistered { get; }
+    public bool MuteAllRegistered { get; }
+    public bool PrivateDiscussionRegistered { get; }
+    public bool IsRegistered => MuteAllRegistered || PrivateDiscussionRegistered;
+    public string? ConflictWarning { get; }
 
     public GlobalHotkeyService(Window window, Action onMuteAll, Action onPrivateDiscussion)
     {
@@ -43,9 +46,14 @@ public sealed class GlobalHotkeyService : IDisposable
         _source = HwndSource.FromHwnd(_hwnd);
         _source?.AddHook(WndProc);
 
-        bool r1 = RegisterHotKey(_hwnd, HotkeyMuteAllId, ModControl | ModAlt, VkM);
-        bool r2 = RegisterHotKey(_hwnd, HotkeyPrivateId, ModControl | ModAlt, VkP);
-        IsRegistered = r1 || r2;
+        MuteAllRegistered = RegisterHotKey(_hwnd, HotkeyMuteAllId, ModControl | ModAlt, VkM);
+        PrivateDiscussionRegistered = RegisterHotKey(_hwnd, HotkeyPrivateId, ModControl | ModAlt, VkP);
+
+        var failed = new List<string>();
+        if (!MuteAllRegistered) failed.Add("Ctrl+Alt+M（全体静音）");
+        if (!PrivateDiscussionRegistered) failed.Add("Ctrl+Alt+P（私下讨论）");
+        if (failed.Count > 0)
+            ConflictWarning = $"全局热键被其他软件占用：{string.Join("、", failed)}（不影响界面按钮点击）";
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)

@@ -314,7 +314,8 @@ public sealed class SmartPickupCoordinator
 
                     if (_primaryHoldMs >= _options.MinHoldMs && _pendingChallengerMs >= _options.SwitchConfirmMs)
                     {
-                        CommitHandover(in inputs[bestCandidateIdx], nowTicks);
+                        var nextPrimary = inputs[bestCandidateIdx];
+                        CommitHandover(in nextPrimary, nowTicks);
                         currentPrimaryIdx = bestCandidateIdx;
                     }
                 }
@@ -344,7 +345,8 @@ public sealed class SmartPickupCoordinator
                     if (_pendingChallengerMs >= _options.SwitchConfirmMs &&
                         (_primaryHoldMs >= _options.MinHoldMs || _primarySilenceMs >= _options.SwitchConfirmMs))
                     {
-                        CommitHandover(in inputs[bestCandidateIdx], nowTicks);
+                        var nextPrimary = inputs[bestCandidateIdx];
+                        CommitHandover(in nextPrimary, nowTicks);
                         currentPrimaryIdx = bestCandidateIdx;
                     }
                 }

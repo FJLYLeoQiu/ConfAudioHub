@@ -941,4 +941,330 @@ public sealed class CoreAudioTests
         Assert.Equal(401L, finalRaw.FrameSequence);
         Assert.Equal(401L, finalProc.FrameSequence);
     }
+
+    private static SmartPickupFrameInput MakePickupInput(
+        string id,
+        string zoneId,
+        bool eligible,
+        bool hasSpeech,
+        float speechScore,
+        MicRole role = MicRole.Table,
+        int priority = 50,
+        float healthScore = 100.0f) => new()
+    {
+        ChannelId = id,
+        ZoneId = zoneId,
+        ZoneName = zoneId,
+        MicRole = role,
+        Priority = priority,
+        IsEligible = eligible,
+        IsFaultedOrDisconnected = !eligible,
+        RawHasValidSpeech = hasSpeech,
+        RawSpeechQualityScore = hasSpeech ? speechScore : 0.0f,
+        RawRmsDb = hasSpeech ? -22.0f : -75.0f,
+        RawEstimatedSnrDb = hasSpeech ? 20.0f : 0.0f,
+        RawSignalHealthScore = healthScore,
+        PreAgcRms = hasSpeech ? 0.08f : 0.0005f
+    };
+
+    [Fact]
+    public void SmartPickup_SilentAndMutedMicsNeverWinSelection()
+    {
+        var coord = new SmartPickupCoordinator();
+        coord.RegisterChannel("m1");
+        coord.RegisterChannel("m2");
+
+        var frame = new List<SmartPickupFrameInput>
+        {
+            MakePickupInput("m1", "host-podium", eligible: true, hasSpeech: false, speechScore: 0.0f, role: MicRole.Host),
+            MakePickupInput("m2", "table-left", eligible: false, hasSpeech: true, speechScore: 95.0f, role: MicRole.Table)
+        };
+
+        for (int i = 0; i < 30; i++)
+            coord.ProcessFrame(frame, enabled: true);
+
+        Assert.True(coord.TryGetSnapshot(out var snap));
+        Assert.True(snap.Enabled);
+        Assert.Equal(PickupSelectionMode.Idle, snap.Mode);
+        Assert.Null(snap.PrimaryChannelId);
+        Assert.Equal(0L, snap.HandoverCount);
+        Assert.Equal(0.0f, coord.GetSmoothedGain("m2"));
+    }
+
+    [Fact]
+    public void SmartPickup_HostWalkingAcrossThreeMicsHandsOverSmoothlyWithoutPingPong()
+    {
+        var coord = new SmartPickupCoordinator();
+        coord.RegisterChannel("j1");
+        coord.RegisterChannel("j2");
+        coord.RegisterChannel("j3");
+
+        // Phase 1: Host starts near Jabra 1 (400ms)
+        for (int i = 0; i < 40; i++)
+        {
+            var inputs = new List<SmartPickupFrameInput>
+            {
+                MakePickupInput("j1", "zone-front", true, true, 85.0f),
+                MakePickupInput("j2", "zone-mid", true, true, 52.0f),
+                MakePickupInput("j3", "zone-rear", true, false, 0.0f)
+            };
+            coord.ProcessFrame(inputs, enabled: true);
+        }
+
+        Assert.True(coord.TryGetSnapshot(out var s1));
+        Assert.Equal("j1", s1.PrimaryChannelId);
+        Assert.Equal("zone-front", s1.PrimaryZoneId);
+        float j1GainBeforeWalk = coord.GetSmoothedGain("j1");
+        float j2GainBeforeWalk = coord.GetSmoothedGain("j2");
+        Assert.True(j1GainBeforeWalk > 0.95f);
+        Assert.True(j2GainBeforeWalk < 0.15f);
+
+        // Phase 2: Host walks to Jabra 2 (400ms) — Jabra 2 clearly stronger than Jabra 1
+        float maxStepDelta = 0.0f;
+        float prevJ2Gain = j2GainBeforeWalk;
+        for (int i = 0; i < 40; i++)
+        {
+            var inputs = new List<SmartPickupFrameInput>
+            {
+                MakePickupInput("j1", "zone-front", true, true, 55.0f),
+                MakePickupInput("j2", "zone-mid", true, true, 86.0f),
+                MakePickupInput("j3", "zone-rear", true, false, 0.0f)
+            };
+            coord.ProcessFrame(inputs, enabled: true);
+            float g2 = coord.GetSmoothedGain("j2");
+            maxStepDelta = MathF.Max(maxStepDelta, MathF.Abs(g2 - prevJ2Gain));
+            prevJ2Gain = g2;
+        }
+
+        Assert.True(coord.TryGetSnapshot(out var s2));
+        Assert.Equal("j2", s2.PrimaryChannelId);
+        Assert.Equal("zone-mid", s2.PrimaryZoneId);
+        Assert.Equal(HandoverReason.QualityHandover, s2.LastHandoverReason);
+        Assert.True(coord.GetSmoothedGain("j2") > 0.90f);
+        Assert.True(maxStepDelta < 0.40f, $"Handover gain jumped too abruptly: {maxStepDelta:0.00}");
+
+        // Phase 3: Host walks to Jabra 3 (400ms)
+        for (int i = 0; i < 40; i++)
+        {
+            var inputs = new List<SmartPickupFrameInput>
+            {
+                MakePickupInput("j1", "zone-front", true, false, 0.0f),
+                MakePickupInput("j2", "zone-mid", true, true, 50.0f),
+                MakePickupInput("j3", "zone-rear", true, true, 88.0f)
+            };
+            coord.ProcessFrame(inputs, enabled: true);
+        }
+
+        Assert.True(coord.TryGetSnapshot(out var s3));
+        Assert.Equal("j3", s3.PrimaryChannelId);
+        Assert.Equal("zone-rear", s3.PrimaryZoneId);
+        Assert.Equal(3L, s3.HandoverCount); // InitialLock(j1) + j2 + j3
+    }
+
+    [Fact]
+    public void SmartPickup_HysteresisRejectsBriefNoiseSpikesAndPreventsPingPong()
+    {
+        var coord = new SmartPickupCoordinator();
+        coord.RegisterChannel("m1");
+        coord.RegisterChannel("m2");
+
+        // Lock m1 for 400ms
+        for (int i = 0; i < 40; i++)
+        {
+            coord.ProcessFrame(new[]
+            {
+                MakePickupInput("m1", "z1", true, true, 78.0f),
+                MakePickupInput("m2", "z2", true, true, 60.0f)
+            }, enabled: true);
+        }
+
+        // Case A: Small jitter (+5 pts < 8 pt SwitchMarginScore) for 300ms => must NOT switch
+        for (int i = 0; i < 30; i++)
+        {
+            coord.ProcessFrame(new[]
+            {
+                MakePickupInput("m1", "z1", true, true, 75.0f),
+                MakePickupInput("m2", "z2", true, true, 80.0f)
+            }, enabled: true);
+        }
+        Assert.True(coord.TryGetSnapshot(out var afterJitter));
+        Assert.Equal("m1", afterJitter.PrimaryChannelId);
+        Assert.Equal(1L, afterJitter.HandoverCount);
+
+        // Case B: Brief 50ms spike (+20 pts, shorter than 120ms SwitchConfirmMs) => must NOT switch
+        for (int i = 0; i < 5; i++)
+        {
+            coord.ProcessFrame(new[]
+            {
+                MakePickupInput("m1", "z1", true, true, 70.0f),
+                MakePickupInput("m2", "z2", true, true, 92.0f)
+            }, enabled: true);
+        }
+        Assert.True(coord.TryGetSnapshot(out var afterSpike));
+        Assert.Equal("m1", afterSpike.PrimaryChannelId);
+        Assert.Equal(1L, afterSpike.HandoverCount);
+    }
+
+    [Fact]
+    public void SmartPickup_SimultaneousMultiSpeakerRetainsCoSpeakerWithoutDroppingVoice()
+    {
+        var coord = new SmartPickupCoordinator();
+        coord.RegisterChannel("m1");
+        coord.RegisterChannel("m2");
+        coord.RegisterChannel("m3");
+
+        for (int i = 0; i < 35; i++)
+        {
+            coord.ProcessFrame(new[]
+            {
+                MakePickupInput("m1", "z1", true, true, 82.0f),
+                MakePickupInput("m2", "z2", true, true, 79.0f), // within CoSpeakerScoreDelta (10) & >= 45
+                MakePickupInput("m3", "z3", true, false, 0.0f)
+            }, enabled: true);
+        }
+
+        Assert.True(coord.TryGetSnapshot(out var snap));
+        Assert.Equal(PickupSelectionMode.MultiSpeaker, snap.Mode);
+        Assert.Equal("m1", snap.PrimaryChannelId);
+        Assert.Equal(1, snap.CoSpeakerCount);
+
+        Assert.True(coord.TryGetChannelDecision("m1", out var d1));
+        Assert.True(coord.TryGetChannelDecision("m2", out var d2));
+        Assert.True(coord.TryGetChannelDecision("m3", out var d3));
+
+        Assert.Equal(ChannelSelectionRole.Primary, d1.Role);
+        Assert.Equal(ChannelSelectionRole.CoSpeaker, d2.Role);
+        Assert.Equal(ChannelSelectionRole.Standby, d3.Role);
+        Assert.True(d1.SmoothedGain >= 0.40f && d2.SmoothedGain >= 0.40f,
+            $"Both simultaneous speakers should remain clearly audible: m1={d1.SmoothedGain:0.00}, m2={d2.SmoothedGain:0.00}");
+        Assert.True(d3.SmoothedGain <= 0.12f, $"Silent standby mic should stay attenuated: m3={d3.SmoothedGain:0.00}");
+    }
+
+    [Fact]
+    public void SmartPickup_ImmediateFailoverWhenPrimaryDisconnectsOrMutes()
+    {
+        var coord = new SmartPickupCoordinator();
+        coord.RegisterChannel("m1");
+        coord.RegisterChannel("m2");
+
+        // Lock m1 for only 50ms (< 300ms MinHoldMs)
+        for (int i = 0; i < 5; i++)
+        {
+            coord.ProcessFrame(new[]
+            {
+                MakePickupInput("m1", "z1", true, true, 85.0f),
+                MakePickupInput("m2", "z2", true, true, 70.0f)
+            }, enabled: true);
+        }
+        Assert.True(coord.TryGetSnapshot(out var before));
+        Assert.Equal("m1", before.PrimaryChannelId);
+
+        // Next single frame: m1 disconnects / mutes -> MUST failover immediately without waiting MinHoldMs
+        coord.ProcessFrame(new[]
+        {
+            MakePickupInput("m1", "z1", eligible: false, hasSpeech: false, speechScore: 0.0f),
+            MakePickupInput("m2", "z2", eligible: true, hasSpeech: true, speechScore: 70.0f)
+        }, enabled: true);
+
+        Assert.True(coord.TryGetSnapshot(out var after));
+        Assert.Equal("m2", after.PrimaryChannelId);
+        Assert.Equal(PickupSelectionMode.Failover, after.Mode);
+        Assert.Equal(HandoverReason.PrimaryFaultFailover, after.LastHandoverReason);
+    }
+
+    [Fact]
+    public void SmartPickup_HostRoleBonusPrefersHostDuringEqualSpeechButAllowsWalkHandover()
+    {
+        var coord = new SmartPickupCoordinator();
+        coord.RegisterChannel("host");
+        coord.RegisterChannel("table");
+
+        // Equal raw speech quality (76 vs 76): Host (+6 bonus) wins
+        for (int i = 0; i < 40; i++)
+        {
+            coord.ProcessFrame(new[]
+            {
+                MakePickupInput("host", "podium", true, true, 76.0f, role: MicRole.Host),
+                MakePickupInput("table", "table-1", true, true, 76.0f, role: MicRole.Table)
+            }, enabled: true);
+        }
+        Assert.True(coord.TryGetSnapshot(out var sTie));
+        Assert.Equal("host", sTie.PrimaryChannelId);
+
+        // Host clearly dominant over room crosstalk -> HostTracking mode
+        for (int i = 0; i < 5; i++)
+        {
+            coord.ProcessFrame(new[]
+            {
+                MakePickupInput("host", "podium", true, true, 80.0f, role: MicRole.Host),
+                MakePickupInput("table", "table-1", true, true, 60.0f, role: MicRole.Table)
+            }, enabled: true);
+        }
+        Assert.True(coord.TryGetSnapshot(out var sHost));
+        Assert.Equal("host", sHost.PrimaryChannelId);
+        Assert.Equal(PickupSelectionMode.HostTracking, sHost.Mode);
+
+        // Host walks away from podium to table-1: table raw quality jumps to 90 vs podium 65 -> must hand over
+        for (int i = 0; i < 30; i++)
+        {
+            coord.ProcessFrame(new[]
+            {
+                MakePickupInput("host", "podium", true, true, 65.0f, role: MicRole.Host),
+                MakePickupInput("table", "table-1", true, true, 90.0f, role: MicRole.Table)
+            }, enabled: true);
+        }
+        Assert.True(coord.TryGetSnapshot(out var sWalk));
+        Assert.Equal("table", sWalk.PrimaryChannelId);
+        Assert.Equal("table-1", sWalk.PrimaryZoneId);
+    }
+
+    [Fact]
+    public void SmartPickup_ConcurrentSeqLockSnapshotReadsAreConsistent()
+    {
+        var coord = new SmartPickupCoordinator();
+        coord.RegisterChannel("m1");
+        coord.RegisterChannel("m2");
+
+        var inputs = new List<SmartPickupFrameInput>
+        {
+            MakePickupInput("m1", "z1", true, true, 82.0f),
+            MakePickupInput("m2", "z2", true, false, 0.0f)
+        };
+        coord.ProcessFrame(inputs, enabled: true);
+
+        bool done = false;
+        int errors = 0;
+        int reads = 0;
+
+        var reader = Task.Run(() =>
+        {
+            long lastSeq = 0;
+            while (!Volatile.Read(ref done))
+            {
+                if (coord.TryGetSnapshot(out var snap))
+                {
+                    Interlocked.Increment(ref reads);
+                    if (snap.FrameSequence < lastSeq)
+                        Interlocked.Increment(ref errors);
+                    else
+                        lastSeq = snap.FrameSequence;
+                }
+            }
+        });
+
+        for (int f = 0; f < 500; f++)
+        {
+            inputs[0] = MakePickupInput("m1", "z1", true, (f % 40) < 25, 82.0f);
+            inputs[1] = MakePickupInput("m2", "z2", true, (f % 40) >= 20, 88.0f);
+            coord.ProcessFrame(inputs, enabled: true);
+        }
+
+        Volatile.Write(ref done, true);
+        reader.Wait();
+
+        Assert.True(reads > 0);
+        Assert.Equal(0, errors);
+        Assert.True(coord.TryGetSnapshot(out var finalSnap));
+        Assert.Equal(501L, finalSnap.FrameSequence);
+    }
 }

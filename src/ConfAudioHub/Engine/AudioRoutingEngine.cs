@@ -13,11 +13,11 @@ using NAudio.Wave.SampleProviders;
 namespace ConfAudioHub.Engine;
 
 /// <summary>
-/// Full-featured real-time WASAPI audio routing engine (v0.7.0-stage2):
+/// Full-featured real-time WASAPI audio routing engine (v0.7.0-stage3):
 /// - Hot-plug IMMNotificationClient watcher + independent single-channel auto-reconnect
 /// - Lightweight pre-check mic preview mode (LED metering before starting meeting)
 /// - Headset pairing chime generator ("响一声" test tone)
-/// - 10ms master-clock 48kHz float32 mixing, Dugan Auto-Mix, Adaptive/RNNoise Denoiser, N-1 Intercom
+/// - 10ms master-clock 48kHz float32 mixing, Dugan Auto-Mix / SmartPickupCoordinator, Adaptive/RNNoise Denoiser, N-1 Intercom
 /// - Simultaneous isolated per-speaker WAV multitrack recording
 /// </summary>
 public sealed class AudioRoutingEngine : IDisposable
@@ -29,6 +29,7 @@ public sealed class AudioRoutingEngine : IDisposable
     private readonly DuganAutoMixer _autoMixer = new();
     private readonly MultitrackRecorder _recorder = new();
     private readonly DeviceClockManager _clockManager = new();
+    private readonly SmartPickupCoordinator _smartPickup = new();
     private readonly ConcurrentDictionary<string, ChannelRuntime> _channels = new();
     private readonly ConcurrentDictionary<string, PreviewCaptureRuntime> _previewCaptures = new();
     private readonly ConcurrentQueue<IDisposable> _pendingDispose = new();
@@ -203,6 +204,7 @@ public sealed class AudioRoutingEngine : IDisposable
             if (!desired.ContainsKey(existingId) && _channels.TryRemove(existingId, out var removed))
             {
                 _clockManager.RemoveChannel(existingId);
+                _smartPickup.RemoveChannel(existingId);
                 _pendingDispose.Enqueue(removed);
             }
         }
@@ -236,6 +238,7 @@ public sealed class AudioRoutingEngine : IDisposable
                 var runtime = new ChannelRuntime(chCfg, cap, render);
                 runtime.Aec.DelayMs = chCfg.AcousticDelayMs;
                 _clockManager.RegisterChannel(chId);
+                _smartPickup.RegisterChannel(chId);
                 _channels[chId] = runtime;
                 if (_recorder.IsRecording)
                     _recorder.EnsureTrack(chCfg.ChannelId, chCfg.Label);
@@ -279,6 +282,17 @@ public sealed class AudioRoutingEngine : IDisposable
                 _config.EnableSoftwareAec = softwareAec.Value;
         }
     }
+
+    public void SetSmartPickupLive(bool enabled)
+    {
+        lock (_lifecycleLock)
+        {
+            _config.EnableSmartPickup = enabled;
+        }
+    }
+
+    public bool TryGetSmartPickupSnapshot(out SmartPickupSnapshot snapshot) =>
+        _smartPickup.TryGetSnapshot(out snapshot);
 
     public List<AudioDeviceDto> ListDevices()
     {
@@ -495,6 +509,7 @@ public sealed class AudioRoutingEngine : IDisposable
                 var runtime = new ChannelRuntime(chCfg, cap, render);
                 runtime.Aec.DelayMs = chCfg.AcousticDelayMs;
                 _clockManager.RegisterChannel(chCfg.ChannelId);
+                _smartPickup.RegisterChannel(chCfg.ChannelId);
                 _channels[chCfg.ChannelId] = runtime;
             }
 
@@ -541,6 +556,7 @@ public sealed class AudioRoutingEngine : IDisposable
                 ch.Dispose();
             _channels.Clear();
             _clockManager.Clear();
+            _smartPickup.Reset();
             DrainPendingDisposals();
 
             _virtualMicOut?.Dispose();
@@ -628,13 +644,17 @@ public sealed class AudioRoutingEngine : IDisposable
     {
         var chStats = new List<ChannelTelemetry>();
 
+        _smartPickup.TryGetSnapshot(out var smartSnap);
+
         if (_isRunning)
         {
-            string? primaryId = _channels.Values
-                .Where(c => c.Capture is not null && !c.Capture.IsFaulted && c.Config.Enabled && !c.Config.Muted && c.Dsp.VoiceActive)
-                .OrderByDescending(c => c.LastDuganGain)
-                .Select(c => c.Config.ChannelId)
-                .FirstOrDefault();
+            string? primaryId = (smartSnap.Enabled && !string.IsNullOrEmpty(smartSnap.PrimaryChannelId))
+                ? smartSnap.PrimaryChannelId
+                : _channels.Values
+                    .Where(c => c.Capture is not null && !c.Capture.IsFaulted && c.Config.Enabled && !c.Config.Muted && c.Dsp.VoiceActive)
+                    .OrderByDescending(c => c.LastDuganGain)
+                    .Select(c => c.Config.ChannelId)
+                    .FirstOrDefault();
 
             foreach (var ch in _channels.Values)
             {
@@ -647,6 +667,7 @@ public sealed class AudioRoutingEngine : IDisposable
                 // once frame 1 has completed, or a known-consistent unavailable baseline before
                 // frame 1 — never drops the channel from UI telemetry during the AEC/DSP window.
                 ch.QualityPair.TryReadPair(ch.Config.ChannelId, out var rawQ, out var procQ);
+                _smartPickup.TryGetChannelDecision(ch.Config.ChannelId, out var pickupDec);
 
                 chStats.Add(new ChannelTelemetry(
                     ch.Config.ChannelId,
@@ -681,7 +702,9 @@ public sealed class AudioRoutingEngine : IDisposable
                     clk.BufferDiscontinuityEvents,
                     ch.Config.ZoneId,
                     ch.Config.MicRole.ToString(),
-                    procQ.HealthStatus.ToString()
+                    procQ.HealthStatus.ToString(),
+                    smartSnap.Enabled ? pickupDec.Role.ToString() : "Inactive",
+                    smartSnap.Enabled ? pickupDec.CompositeScore : 0.0f
                 ));
             }
         }
@@ -742,7 +765,12 @@ public sealed class AudioRoutingEngine : IDisposable
             bridgeWarning,
             _recorder.State.ToString(),
             _recorder.CurrentQueueDepth,
-            _recorder.CurrentDroppedFrames
+            _recorder.CurrentDroppedFrames,
+            smartSnap.Enabled,
+            smartSnap.Mode.ToString(),
+            smartSnap.PrimaryChannelId,
+            smartSnap.PrimaryZoneId,
+            smartSnap.HandoverCount
         );
     }
 
@@ -798,6 +826,7 @@ public sealed class AudioRoutingEngine : IDisposable
         float[] silentFrame = new float[FrameSamples];
         var activeList = new List<ChannelRuntime>(16);
         var duganRmsInputs = new List<(string ChannelId, float Rms, bool Enabled)>(16);
+        var smartPickupInputs = new List<SmartPickupFrameInput>(16);
 
         try
         {
@@ -816,7 +845,9 @@ public sealed class AudioRoutingEngine : IDisposable
             activeList.Clear();
             foreach (var item in _channels.Values) activeList.Add(item);
             duganRmsInputs.Clear();
+            smartPickupInputs.Clear();
             bool globalDenoiser = _config.EnableGlobalDenoiser;
+            bool smartPickupEnabled = _config.EnableSmartPickup;
             int speakerphonesPlayingRemote = 0;
             for (int i = 0; i < activeList.Count; i++)
             {
@@ -919,9 +950,39 @@ public sealed class AudioRoutingEngine : IDisposable
 
                 bool feedsConf = !privateDiscussion && capAlive && !ch.Config.Muted && ch.Config.SendToConference;
                 duganRmsInputs.Add((ch.Config.ChannelId, ch.Dsp.LastPreAgcRms, feedsConf));
+
+                if (smartPickupEnabled)
+                {
+                    var rawState = ch.RawQualityAnalyzer.WriterLastPublishedState;
+                    smartPickupInputs.Add(new SmartPickupFrameInput
+                    {
+                        ChannelId = ch.Config.ChannelId,
+                        ZoneId = ch.Config.ZoneId,
+                        ZoneName = ch.Config.ZoneName,
+                        MicRole = ch.Config.MicRole,
+                        Priority = ch.Config.Priority,
+                        IsEligible = feedsConf,
+                        IsFaultedOrDisconnected = !capAlive,
+                        RawHasValidSpeech = rawState.HasValidSpeech,
+                        RawSpeechQualityScore = rawState.HasSpeechQualityScore ? rawState.SpeechQualityScoreValue : 0.0f,
+                        RawRmsDb = rawState.RmsDb,
+                        RawEstimatedSnrDb = rawState.EstimatedSnrDb,
+                        RawSignalHealthScore = rawState.SignalHealthScore,
+                        PreAgcRms = ch.Dsp.LastPreAgcRms
+                    });
+                }
             }
 
-            var duganGains = _autoMixer.ComputeGainsFromRms(duganRmsInputs, _config.EnableDuganAutoMix);
+            IReadOnlyDictionary<string, float>? duganGains = null;
+            if (smartPickupEnabled)
+            {
+                _smartPickup.ProcessFrame(smartPickupInputs, enabled: true, frameDurationMs: 10.0);
+            }
+            else
+            {
+                _smartPickup.PublishDisabled();
+                duganGains = _autoMixer.ComputeGainsFromRms(duganRmsInputs, _config.EnableDuganAutoMix);
+            }
 
             // Smooth Remote PA Ducking: when Room PA is loudly playing remote speech, attenuate tabletop speakerphone mics
             // (Jabra) to suppress acoustic echo from PA -> Jabra, while keeping in-ear headset mics at full gain for free interruption.
@@ -935,7 +996,9 @@ public sealed class AudioRoutingEngine : IDisposable
 
             foreach (var ch in activeList)
             {
-                float dg = duganGains.GetValueOrDefault(ch.Config.ChannelId, 0.0f);
+                float dg = smartPickupEnabled
+                    ? _smartPickup.GetSmoothedGain(ch.Config.ChannelId)
+                    : duganGains!.GetValueOrDefault(ch.Config.ChannelId, 0.0f);
                 ch.LastDuganGain = dg;
 
                 if (privateDiscussion || !ch.Config.Enabled || ch.Config.Muted || !ch.Config.SendToConference || dg <= 0.0f)

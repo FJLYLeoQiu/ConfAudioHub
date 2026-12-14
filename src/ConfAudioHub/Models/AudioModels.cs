@@ -122,7 +122,9 @@ public sealed record ChannelTelemetry(
     long BufferDiscontinuityEvents = 0,
     string ZoneId = "table-center",
     string MicRole = "Table",
-    string HealthStatus = "Healthy"
+    string HealthStatus = "Healthy",
+    string PickupRole = "Inactive",
+    float SmartPickupScore = 0.0f
 );
 
 public sealed record EngineTelemetry(
@@ -140,5 +142,10 @@ public sealed record EngineTelemetry(
     string? BridgeHealthWarning = null,
     string RecorderState = "Stopped",
     int RecordingQueueDepth = 0,
-    long RecordingDroppedFrames = 0
+    long RecordingDroppedFrames = 0,
+    bool SmartPickupEnabled = false,
+    string SmartPickupMode = "Disabled",
+    string? PrimarySpeakerChannelId = null,
+    string? ActiveZoneId = null,
+    long SmartPickupHandoverCount = 0
 );

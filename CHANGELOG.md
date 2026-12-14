@@ -1,5 +1,17 @@
 # Changelog — ConfAudioHub 完整版本修订清单
 
+## [v0.7.0-stage3] - 2026-12-14（V0.7.x 专项升级 · 阶段三：智能选麦、主持人动态跟踪与无缝跨麦切换）
+### 新增与增强
+- **智能选麦与主持人动态跟踪核心 (`SmartPickupCoordinator`)**：
+  - 新增 `Models/SmartPickupModels.cs` 与 `Dsp/SmartPickupCoordinator.cs`，在 10ms `MixLoop` 实时热路径中零每帧堆分配运行。
+  - **严格基于原始物理拾音质量比较**：仅在确认 `RawHasValidSpeech == true` 后比较 AEC/AGC 前的 `RawSpeechQualityScore` 与 `RawSignalHealthScore`，静音/底噪/主动静音麦绝不误夺主麦，且不受远端 AGC 放大干扰。
+  - **防乒乓迟滞 + 确认窗 + 最小保持时间**：默认 `SwitchMarginScore = 8.0`、`SwitchConfirmMs = 120ms`、`MinHoldMs = 300ms`，抑制瞬态噪声尖峰与来回切麦；主麦断连/故障/静音时自动跳过保持时间、0ms 瞬时故障切换（`PrimaryFaultFailover`）。
+  - **主持人角色加权与走动无缝接力**：`MicRole.Host` 仅在有效发言时叠加有限优先加权（`+6.0`），主持人走近其他桌面麦时由原始信噪比优势自然接力，并通过非对称平滑增益（起音 `0.35` / 释放 `0.10`）实现无咔哒声、无吞字平滑跨麦切换。
+  - **多人同时发言（CoSpeaker）保护**：当多路麦克风同时具备高质量有效语音时进入 `MultiSpeaker` 模式，主麦与协同麦按评分归一化共享总增益，非发言麦平滑压低至待机底噪门限（`0.08`），防止吞掉同时插话。
+- **引擎接入与安全回退边界**：
+  - `AudioRoutingEngine` 新增 `SetSmartPickupLive(bool)`、`TryGetSmartPickupSnapshot(out SmartPickupSnapshot)` 及 `EngineTelemetry` / `ChannelTelemetry` 兼容遥测字段；`EnableSmartPickup` 默认仍为 `false`（关闭时 100% 走既有经典 Dugan 自动混音路径，零风险随时回退）。
+- **测试扩充至 32 项**：保留全部 25 项既有测试，新增 7 项阶段三单元测试（静音/静音麦不中选、主持人跨 3 麦走动平滑切换、迟滞防尖峰防乒乓、多人双讲 CoSpeaker 保留、主麦断连 0ms 瞬时容灾、主持人加权与走动让渡、SeqLock 并发快照一致性）。
+
 ## [v0.7.0-stage2.3] - 2026-12-14（启动闪退热修复）
 ### 修复
 - **修复启动时 `InitializeComponent()` 触发 `DenoiserCheckBox_Changed` 导致的 `NullReferenceException` 闪退**：将 `MainWindow._suppressReload` 初始值设为 `true`（直到首次 `RefreshDeviceList()` 结束才解除），防止 XAML 解析 `IsChecked="True"` 期间提前触发控件事件并访问尚未初始化的 `SoftwareAecCheckBox` / `RemoteDuckingCheckBox`。

@@ -875,4 +875,70 @@ public sealed class CoreAudioTests
             0, 0, false, true, 48000, 1.0, 100, 300);
         Assert.False(manager.TryGetMetrics("registered", out _));
     }
+
+    [Fact]
+    public void PairedMicQualityBuffer_ConcurrentReadsAlwaysMatchFrameSequenceDuringDspWindow()
+    {
+        var rawAnalyzer = new MicQualityAnalyzer();
+        var procAnalyzer = new MicQualityAnalyzer();
+        var pairBuffer = new PairedMicQualityBuffer();
+
+        // Before frame 1: TryReadPair returns false with safe unavailable baseline (never throws/tears)
+        Assert.False(pairBuffer.TryReadPair("ch-pair", out var initRaw, out var initProc));
+        Assert.Equal(0L, initRaw.FrameSequence);
+        Assert.Equal(0L, initProc.FrameSequence);
+        Assert.Equal(DeviceHealthStatus.Disconnected, initProc.HealthStatus);
+        Assert.Null(initProc.SpeechQualityScore);
+
+        var frame = new float[480];
+        for (int i = 0; i < frame.Length; i++)
+            frame[i] = 0.15f * MathF.Sin(2.0f * MathF.PI * 500.0f * i / 48000.0f);
+
+        // Publish frame 1 before starting concurrent readers
+        rawAnalyzer.AnalyzeFrame(frame, true, false, false, null, false, 0, -1.0f);
+        procAnalyzer.AnalyzeFrame(frame, true, false, false, true, false, 0, -1.0f);
+        pairBuffer.PublishFromWriter(rawAnalyzer, procAnalyzer);
+
+        bool done = false;
+        int mismatches = 0;
+        int droppedReads = 0;
+        int successfulReads = 0;
+
+        var readerTask = Task.Run(() =>
+        {
+            long lastSeq = 0;
+            while (!Volatile.Read(ref done))
+            {
+                if (!pairBuffer.TryReadPair("ch-pair", out var r, out var pSnap))
+                {
+                    Interlocked.Increment(ref droppedReads);
+                    continue;
+                }
+                Interlocked.Increment(ref successfulReads);
+                if (r.FrameSequence != pSnap.FrameSequence || r.FrameSequence < lastSeq)
+                    Interlocked.Increment(ref mismatches);
+                else
+                    lastSeq = r.FrameSequence;
+            }
+        });
+
+        // Simulate 400 frames with an explicit gap between Raw and Processed (mimicking AEC + DSP)
+        for (int f = 0; f < 400; f++)
+        {
+            rawAnalyzer.AnalyzeFrame(frame, true, false, false, null, false, f, -1.0f);
+            Thread.SpinWait(400); // simulate AEC/DSP window where raw.FrameSequence == processed.FrameSequence + 1
+            procAnalyzer.AnalyzeFrame(frame, true, false, false, true, false, f, -1.0f);
+            pairBuffer.PublishFromWriter(rawAnalyzer, procAnalyzer);
+        }
+
+        Volatile.Write(ref done, true);
+        readerTask.Wait();
+
+        Assert.True(successfulReads > 0);
+        Assert.Equal(0, mismatches);
+        Assert.Equal(0, droppedReads);
+        Assert.True(pairBuffer.TryReadPair("ch-pair", out var finalRaw, out var finalProc));
+        Assert.Equal(401L, finalRaw.FrameSequence);
+        Assert.Equal(401L, finalProc.FrameSequence);
+    }
 }

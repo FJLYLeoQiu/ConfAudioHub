@@ -17,7 +17,7 @@ public sealed class MicQualityAnalyzer
     private const float MinValidSpeechSnrDb = 4.0f;
     private const float MinValidSpeechVadProb = 0.55f;
 
-    private struct SnapshotState
+    internal struct SnapshotState
     {
         public long FrameSequence;
         public float RmsDb;
@@ -48,12 +48,15 @@ public sealed class MicQualityAnalyzer
     private long _seq;
     private SnapshotState _published;
 
+    /// <summary>Writer-only accessor used by PairedMicQualityBuffer after AnalyzeFrame completes on MixLoop.</summary>
+    internal SnapshotState WriterLastPublishedState => _published;
+
     public MicQualityAnalyzer()
     {
         _published = CreateDefaultState();
     }
 
-    private static SnapshotState CreateDefaultState() => new()
+    internal static SnapshotState CreateDefaultState() => new()
     {
         FrameSequence = 0,
         RmsDb = -90.0f,
@@ -331,6 +334,11 @@ public sealed class MicQualityAnalyzer
     public MicQualityMetrics CreateSnapshot(string channelId, string stage = "Processed")
     {
         SnapshotState s = ReadConsistentState();
+        return Materialize(channelId, stage, s);
+    }
+
+    internal static MicQualityMetrics Materialize(string channelId, string stage, in SnapshotState s)
+    {
         return new MicQualityMetrics(
             channelId,
             stage,
@@ -351,5 +359,87 @@ public sealed class MicQualityAnalyzer
             s.MeasuredTimestampTicks,
             MonotonicClock.ToUtc(s.MeasuredTimestampTicks)
         );
+    }
+}
+
+/// <summary>
+/// Single-writer, lock-free multi-reader SeqLock buffer that publishes a matched (Raw, Processed)
+/// microphone quality snapshot pair atomically under one version sequence.
+/// Guarantees readers never observe cross-frame mismatches during the AEC/DSP window between
+/// Raw and Processed analysis, and never drop channels during UI telemetry polling.
+/// </summary>
+public sealed class PairedMicQualityBuffer
+{
+    private struct PairState
+    {
+        public MicQualityAnalyzer.SnapshotState Raw;
+        public MicQualityAnalyzer.SnapshotState Processed;
+    }
+
+    private long _seq;
+    private PairState _published;
+
+    public PairedMicQualityBuffer()
+    {
+        _published = new PairState
+        {
+            Raw = MicQualityAnalyzer.CreateDefaultState(),
+            Processed = MicQualityAnalyzer.CreateDefaultState()
+        };
+    }
+
+    /// <summary>
+    /// Atomically publishes the latest writer-side Raw and Processed snapshots together.
+    /// Must be called on the same single writer thread (MixLoop) immediately after both analyzers
+    /// have processed the current 10ms frame.
+    /// </summary>
+    public void PublishFromWriter(MicQualityAnalyzer rawAnalyzer, MicQualityAnalyzer processedAnalyzer)
+    {
+        PairState next = new()
+        {
+            Raw = rawAnalyzer.WriterLastPublishedState,
+            Processed = processedAnalyzer.WriterLastPublishedState
+        };
+
+        long current = Volatile.Read(ref _seq);
+        Volatile.Write(ref _seq, current + 1); // odd => write in progress
+        Thread.MemoryBarrier();
+        _published = next;
+        Thread.MemoryBarrier();
+        Volatile.Write(ref _seq, current + 2); // even => write committed
+    }
+
+    /// <summary>
+    /// Reads an atomic, same-frame (Raw, Processed) snapshot pair.
+    /// Returns true only when a validated pair with FrameSequence &gt; 0 and matching Raw/Processed
+    /// frame sequences was read. Otherwise returns false and outputs known-consistent unavailable
+    /// baselines (FrameSequence == 0, Disconnected, SignalHealthScore == 0, SpeechQualityScore == null).
+    /// </summary>
+    public bool TryReadPair(string channelId, out MicQualityMetrics rawQuality, out MicQualityMetrics processedQuality)
+    {
+        for (int attempt = 0; attempt < 64; attempt++)
+        {
+            long v1 = Volatile.Read(ref _seq);
+            if ((v1 & 1) != 0)
+            {
+                Thread.SpinWait(10);
+                continue;
+            }
+            Thread.MemoryBarrier();
+            PairState copy = _published;
+            Thread.MemoryBarrier();
+            long v2 = Volatile.Read(ref _seq);
+            if (v1 == v2)
+            {
+                rawQuality = MicQualityAnalyzer.Materialize(channelId, "Raw", copy.Raw);
+                processedQuality = MicQualityAnalyzer.Materialize(channelId, "Processed", copy.Processed);
+                return copy.Raw.FrameSequence > 0 && copy.Raw.FrameSequence == copy.Processed.FrameSequence;
+            }
+        }
+
+        var unavailable = MicQualityAnalyzer.CreateDefaultState();
+        rawQuality = MicQualityAnalyzer.Materialize(channelId, "Raw", unavailable);
+        processedQuality = MicQualityAnalyzer.Materialize(channelId, "Processed", unavailable);
+        return false;
     }
 }

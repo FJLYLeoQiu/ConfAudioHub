@@ -1,5 +1,13 @@
 # Changelog — ConfAudioHub 完整版本修订清单
 
+## [v0.7.0-stage2.2] - 2026-12-13（合并 PR #4 遥测一致性补强 + 3 项审查修复）
+### 修复与增强
+- **原子成对 Raw/Processed 快照（修复 PR #4 P1 丢通道问题）**：新增无锁 `PairedMicQualityBuffer`（单 SeqLock 版本号同时发布同帧 Raw 与 Processed 状态），消除 AEC/DSP 窗口期内 `GetTelemetry()` 自旋失败并丢弃通道导致 UI 闪烁的问题；首帧未产出前 `GetTelemetry()` 仍保留通道条目并展示不可用基线，`GetMicQualitySnapshots()` 严格仅返回 `FrameSequence > 0` 的同帧配对。
+- **SeqLock 竞争降级与状态明确化**：合并 PR #4 的 `MicQualityAnalyzer` 不可用基线降级；并将 `DeviceClockManager.ChannelClockState.TryReadConsistent` 改为显式返回 `bool`，竞争耗尽时 `TryGetMetrics()` 返回 `false`、`GetAllSnapshots()` 跳过该通道，绝不暴露未校验结构体。
+- **环形缓冲版本化到达速率快照**：合并 PR #4 的 `DriftCompensatingRingBuffer.TryGetArrivalRateSnapshot()`，在 `_sync` 临界区内用奇偶版本序列同步保护首末时间戳与累计样本数，避免跨写入/清空周期混合读数。
+- **实时线程通道生命周期保护**：合并 PR #4 的 `DeviceClockManager.UpdateObservation()` 修正，移除 `GetOrAdd` 兜底，热移除通道不再在 `MixLoop` 重建状态。
+- **指标语义与回归测试**：明确 `RealClockDriftPpm`（主机到达速率偏差历史兼容名）与 `EchoResidualRatio`（非 ERLE）语义；累计单元测试增至 **25 项**（含 PR #4 新增 2 项 + 本轮新增 1 项并发成对快照测试）。
+
 ## [v0.7.0-stage2.1] - 2026-12-13（V0.7.x 阶段二外部代码审查修正）
 - **P1-01 设备时钟与缓冲指标语义修正**：
   - 将 `DeviceClockManager` 中源自环形缓冲 PI 控制的比率明确命名为 `BufferCorrectionPpm`，与基于单调时钟（`Stopwatch`）+ 累计样本计数、仅在持续观测 `>= 5s` 后才计算的 `RealClockDriftPpm`（`double?`，数据不足时为 `null`，绝不伪造）严格区分。
@@ -121,12 +129,3 @@
 
 ## [v0.1.0] - 2026-12-10
 - 初始 MVP：实现 48kHz/10ms WASAPI 多路并发混音、PI 控制动态重采样环形缓冲区（抗时钟漂移）、单路语音 DSP、Dugan 自动混音、N-1 本地对讲及 SysVAD 迁移文档。
-
-## Unreleased — Stage 2 telemetry consistency
-
-- Reject unvalidated SeqLock snapshots on read contention.
-- Return Raw/Processed microphone quality only when both snapshots share a frame sequence.
-- Prevent real-time clock telemetry from recreating state for hot-removed channels.
-- Read ring-buffer arrival timestamps and sample counters through a version-validated snapshot.
-- Clarify that host-arrival rate deviation is not a hardware clock measurement and AEC residual ratio is not ERLE.
-

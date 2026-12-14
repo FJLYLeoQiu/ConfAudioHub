@@ -58,7 +58,7 @@ public sealed class DeviceClockManager
             Volatile.Write(ref _seq, current + 2);
         }
 
-        public ClockSnapshotState ReadConsistent()
+        public bool TryReadConsistent(out ClockSnapshotState state)
         {
             for (int attempt = 0; attempt < 64; attempt++)
             {
@@ -73,11 +73,14 @@ public sealed class DeviceClockManager
                 Thread.MemoryBarrier();
                 long v2 = Volatile.Read(ref _seq);
                 if (v1 == v2)
-                    return copy;
+                {
+                    state = copy;
+                    return true;
+                }
             }
-            // A default value is a known-consistent unavailable snapshot; never return
-            // the concurrently-mutated struct without validating its sequence.
-            return new ClockSnapshotState { TargetLatencyMs = 40.0, ResampleRatio = 1.0 };
+            // Bounded SeqLock retries exhausted: report failure and return a known-consistent baseline.
+            state = new ClockSnapshotState { TargetLatencyMs = 40.0, ResampleRatio = 1.0 };
+            return false;
         }
     }
 
@@ -230,9 +233,9 @@ public sealed class DeviceClockManager
 
     public bool TryGetMetrics(string channelId, out DeviceClockMetrics metrics)
     {
-        if (_states.TryGetValue(channelId, out var state))
+        if (_states.TryGetValue(channelId, out var state) && state.TryReadConsistent(out var snap))
         {
-            metrics = Materialize(channelId, state.ReadConsistent());
+            metrics = Materialize(channelId, snap);
             return true;
         }
 
@@ -245,7 +248,10 @@ public sealed class DeviceClockManager
     {
         var list = new List<DeviceClockMetrics>(_states.Count);
         foreach (var (id, state) in _states)
-            list.Add(Materialize(id, state.ReadConsistent()));
+        {
+            if (state.TryReadConsistent(out var snap))
+                list.Add(Materialize(id, snap));
+        }
         return list;
     }
 

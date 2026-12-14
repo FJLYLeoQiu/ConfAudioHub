@@ -624,29 +624,6 @@ public sealed class AudioRoutingEngine : IDisposable
         }
     }
 
-    private static bool TryGetQualityPair(
-        ChannelRuntime channel,
-        out MicQualityMetrics rawQuality,
-        out MicQualityMetrics processedQuality)
-    {
-        for (int attempt = 0; attempt < 8; attempt++)
-        {
-            var raw = channel.RawQualityAnalyzer.CreateSnapshot(channel.Config.ChannelId, "Raw");
-            var processed = channel.ProcessedQualityAnalyzer.CreateSnapshot(channel.Config.ChannelId, "Processed");
-            if (raw.FrameSequence > 0 && raw.FrameSequence == processed.FrameSequence)
-            {
-                rawQuality = raw;
-                processedQuality = processed;
-                return true;
-            }
-            Thread.SpinWait(20);
-        }
-
-        rawQuality = null!;
-        processedQuality = null!;
-        return false;
-    }
-
     public EngineTelemetry GetTelemetry()
     {
         var chStats = new List<ChannelTelemetry>();
@@ -666,8 +643,10 @@ public sealed class AudioRoutingEngine : IDisposable
                 string state = connected ? "在线" : (ch.IsReconnecting ? "重连中" : "已断开");
 
                 _clockManager.TryGetMetrics(ch.Config.ChannelId, out var clk);
-                if (!TryGetQualityPair(ch, out var rawQ, out var procQ))
-                    continue; // avoid mixing telemetry fields from different 10ms frames
+                // Atomic paired SeqLock read: always returns a same-frame (Raw, Processed) pair
+                // once frame 1 has completed, or a known-consistent unavailable baseline before
+                // frame 1 — never drops the channel from UI telemetry during the AEC/DSP window.
+                ch.QualityPair.TryReadPair(ch.Config.ChannelId, out var rawQ, out var procQ);
 
                 chStats.Add(new ChannelTelemetry(
                     ch.Config.ChannelId,
@@ -774,8 +753,8 @@ public sealed class AudioRoutingEngine : IDisposable
         var list = new List<ChannelQualitySnapshot>(_channels.Count);
         foreach (var ch in _channels.Values)
         {
-            // Reuse the same frame-pair validation as the primary telemetry API.
-            if (TryGetQualityPair(ch, out var raw, out var processed))
+            // Read atomic same-frame pair; skip channels that have not published a frame yet.
+            if (ch.QualityPair.TryReadPair(ch.Config.ChannelId, out var raw, out var processed))
                 list.Add(new ChannelQualitySnapshot(ch.Config.ChannelId, raw, processed));
         }
         return list;
@@ -921,6 +900,7 @@ public sealed class AudioRoutingEngine : IDisposable
                     bufferDiscontinuityEvents: discontinuities,
                     echoResidualRatio: echoRes
                 );
+                ch.QualityPair.PublishFromWriter(ch.RawQualityAnalyzer, ch.ProcessedQualityAnalyzer);
 
                 // Write isolated clean post-DSP speaker track & VAD timeline (muted to silence during private discussion)
                 if (_recorder.IsRecording)
@@ -1102,6 +1082,7 @@ public sealed class AudioRoutingEngine : IDisposable
         public AcousticEchoCanceller Aec { get; } = new(1920);
         public MicQualityAnalyzer RawQualityAnalyzer { get; } = new();
         public MicQualityAnalyzer ProcessedQualityAnalyzer { get; } = new();
+        public PairedMicQualityBuffer QualityPair { get; } = new();
         public float[] WorkFrame { get; } = new float[FrameSamples];
         public float[] AecRefFrame { get; } = new float[FrameSamples];
         public float LastDuganGain { get; set; } = 1.0f;

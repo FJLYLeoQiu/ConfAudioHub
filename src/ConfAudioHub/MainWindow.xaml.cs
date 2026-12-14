@@ -61,7 +61,7 @@ public partial class MainWindow : Window
     private LanRemoteControlServer? _lanRemote;
     private HealthCheckResult? _lastHealthCheck;
     private EngineConfig _savedConfig = new();
-    private bool _suppressReload;
+    private bool _suppressReload = true;
     private bool _allowRealExit;
     private string _resolvedMeetingMicName = string.Empty;
     private readonly Process _currentProcess = Process.GetCurrentProcess();
@@ -515,16 +515,17 @@ public partial class MainWindow : Window
 
     private EngineConfig BuildConfigFromUi() => new()
     {
-        VirtualMicRenderDeviceId = VirtualMicCombo.SelectedValue as string ?? string.Empty,
-        VirtualSpeakerCaptureDeviceId = VirtualSpkCombo.SelectedValue as string ?? string.Empty,
-        RoomSpeakerRenderDeviceId = string.IsNullOrWhiteSpace(RoomSpkCombo.SelectedValue as string)
-            ? null : RoomSpkCombo.SelectedValue as string,
-        RoomSpeakerEnabled = RoomSpkEnabledToggle.IsChecked == true,
-        RoomSpeakerGainDb = (float)RoomSpkGainSlider.Value,
-        EnableDuganAutoMix = DuganCheckBox.IsChecked == true,
-        EnableGlobalDenoiser = DenoiserCheckBox.IsChecked == true,
-        EnableSoftwareAec = SoftwareAecCheckBox.IsChecked == true,
-        EnableRemoteDucking = RemoteDuckingCheckBox.IsChecked == true,
+        VirtualMicRenderDeviceId = VirtualMicCombo?.SelectedValue as string ?? string.Empty,
+        VirtualSpeakerCaptureDeviceId = VirtualSpkCombo?.SelectedValue as string ?? string.Empty,
+        RoomSpeakerRenderDeviceId = string.IsNullOrWhiteSpace(RoomSpkCombo?.SelectedValue as string)
+            ? null : RoomSpkCombo?.SelectedValue as string,
+        RoomSpeakerEnabled = RoomSpkEnabledToggle?.IsChecked == true,
+        RoomSpeakerGainDb = (float)(RoomSpkGainSlider?.Value ?? 0.0),
+        EnableDuganAutoMix = DuganCheckBox?.IsChecked == true,
+        EnableGlobalDenoiser = DenoiserCheckBox?.IsChecked == true,
+        EnableSoftwareAec = SoftwareAecCheckBox?.IsChecked == true,
+        EnableRemoteDucking = RemoteDuckingCheckBox?.IsChecked == true,
+        EnableSmartPickup = _savedConfig.EnableSmartPickup,
         RemoteDuckingAttenuationDb = _savedConfig.RemoteDuckingAttenuationDb,
         ConferenceMasterGainDb = _savedConfig.ConferenceMasterGainDb,
         RemoteReturnGainDb = _savedConfig.RemoteReturnGainDb,

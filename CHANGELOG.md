@@ -1,5 +1,10 @@
 # Changelog — ConfAudioHub 完整版本修订清单
 
+## [v0.7.0-stage2.3] - 2026-12-14（启动闪退热修复）
+### 修复
+- **修复启动时 `InitializeComponent()` 触发 `DenoiserCheckBox_Changed` 导致的 `NullReferenceException` 闪退**：将 `MainWindow._suppressReload` 初始值设为 `true`（直到首次 `RefreshDeviceList()` 结束才解除），防止 XAML 解析 `IsChecked="True"` 期间提前触发控件事件并访问尚未初始化的 `SoftwareAecCheckBox` / `RemoteDuckingCheckBox`。
+- **防御性空值加固**：为 `MainWindow.BuildConfigFromUi()` 中所有 WPF 控件访问补充空条件保护（`?.`），并透传保留 `_savedConfig.EnableSmartPickup`。
+
 ## [v0.7.0-stage2.2] - 2026-12-13（合并 PR #4 遥测一致性补强 + 3 项审查修复）
 ### 修复与增强
 - **原子成对 Raw/Processed 快照（修复 PR #4 P1 丢通道问题）**：新增无锁 `PairedMicQualityBuffer`（单 SeqLock 版本号同时发布同帧 Raw 与 Processed 状态），消除 AEC/DSP 窗口期内 `GetTelemetry()` 自旋失败并丢弃通道导致 UI 闪烁的问题；首帧未产出前 `GetTelemetry()` 仍保留通道条目并展示不可用基线，`GetMicQualitySnapshots()` 严格仅返回 `FrameSequence > 0` 的同帧配对。

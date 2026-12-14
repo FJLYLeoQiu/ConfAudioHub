@@ -82,7 +82,8 @@ public sealed class MicDeviceProfile
 /// - SignalHealthScore (0..100): electrical/link health (connected, no clipping, no jitter).
 /// - SpeechQualityScore (0..100 or null): valid ONLY when HasValidSpeech is true; null (N/A) during silence/noise/mute.
 /// - BufferDiscontinuityEvents: ring-buffer underrun + overflow event count (NOT exact dropped sample/frame count).
-/// - EchoResidualRatio: -1 when software AEC is inactive, far-end is silent, or double-talk is active.
+/// - EchoResidualRatio: AEC error-energy / mic-energy proxy (NOT ERLE or a calibrated echo-cancellation percentage);
+///   -1 when software AEC is inactive, far-end is silent, or double-talk is active.
 /// - MeasuredAtUtc: reconstructed from the real-time monotonic timestamp captured during MixLoop analysis (NOT UI query time).
 /// </summary>
 public sealed record MicQualityMetrics(
@@ -119,8 +120,8 @@ public sealed record ChannelQualitySnapshot(
 /// Per-device buffer stability and monotonic clock-rate telemetry derived from DriftCompensatingRingBuffer.
 /// IMPORTANT:
 /// - BufferCorrectionPpm reflects PI buffer fill-level correction, NOT true hardware clock drift.
-/// - RealClockDriftPpm is computed ONLY after >= 5s of monotonic elapsed time and cumulative sample count;
-///   it is null when insufficient observation time exists (never fabricated).
+/// - RealClockDriftPpm is a legacy property name for estimated host-arrival sample-rate deviation after >= 5s;
+///   it is NOT a direct hardware clock measurement and is null when the observation is inconsistent or insufficient.
 /// - IsBufferStable indicates single-device ring-buffer stability ONLY; it does NOT prove multi-device acoustic time alignment.
 /// - LastBufferWriteTimestampTicks is the host monotonic timestamp when PCM arrived at the ring buffer (NOT hardware capture time).
 /// </summary>

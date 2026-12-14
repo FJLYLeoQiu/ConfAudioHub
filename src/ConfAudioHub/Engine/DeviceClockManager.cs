@@ -75,7 +75,9 @@ public sealed class DeviceClockManager
                 if (v1 == v2)
                     return copy;
             }
-            return _published;
+            // A default value is a known-consistent unavailable snapshot; never return
+            // the concurrently-mutated struct without validating its sequence.
+            return new ClockSnapshotState { TargetLatencyMs = 40.0, ResampleRatio = 1.0 };
         }
     }
 
@@ -106,9 +108,11 @@ public sealed class DeviceClockManager
     public void UpdateFromRingBuffer(string channelId, int nativeSampleRate, DriftCompensatingRingBuffer ringBuffer, bool isConnected)
     {
         long nowTicks = Stopwatch.GetTimestamp();
-        long firstTs = ringBuffer.FirstWriteTimestampTicks;
-        long lastTs = ringBuffer.LastWriteTimestampTicks;
-        double observedSec = (firstTs > 0 && lastTs > firstTs)
+        bool hasArrivalSnapshot = ringBuffer.TryGetArrivalRateSnapshot(
+            out long firstTs,
+            out long lastTs,
+            out long samplesSinceFirstWrite);
+        double observedSec = hasArrivalSnapshot && firstTs > 0 && lastTs > firstTs
             ? (lastTs - firstTs) / (double)Stopwatch.Frequency
             : 0.0;
 
@@ -123,7 +127,7 @@ public sealed class DeviceClockManager
             overflowCount: ringBuffer.OverflowCount,
             hasRecentJitter: ringBuffer.HasRecentJitter,
             isConnected: isConnected,
-            samplesSinceFirstWrite: ringBuffer.SamplesSinceFirstWrite,
+            samplesSinceFirstWrite: hasArrivalSnapshot ? samplesSinceFirstWrite : 0,
             observedElapsedSeconds: observedSec,
             lastBufferWriteTimestampTicks: lastTs,
             measuredTimestampTicks: nowTicks
@@ -150,8 +154,11 @@ public sealed class DeviceClockManager
         long lastBufferWriteTimestampTicks,
         long measuredTimestampTicks)
     {
+        // Channel state must be registered off the real-time thread. A hot-removed
+        // ChannelRuntime may still exist in MixLoop's local snapshot; skip its telemetry
+        // instead of recreating state (and allocating) from the 10ms audio thread.
         if (!_states.TryGetValue(channelId, out var state))
-            state = _states.GetOrAdd(channelId, static _ => new ChannelClockState());
+            return;
 
         long nextSeq = ++state.FrameSeq;
         long discontinuities = underrunCount + overflowCount;

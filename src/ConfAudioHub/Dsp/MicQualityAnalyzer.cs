@@ -66,8 +66,10 @@ public sealed class MicQualityAnalyzer
         BufferDiscontinuityEvents = 0,
         IsMuted = false,
         HasValidSpeech = false,
-        HealthStatus = DeviceHealthStatus.Healthy,
-        SignalHealthScore = 100.0f,
+        // No published frame yet (or a bounded SeqLock read could not validate one).
+        // Report unavailable/disconnected rather than presenting an unobserved channel as healthy.
+        HealthStatus = DeviceHealthStatus.Disconnected,
+        SignalHealthScore = 0.0f,
         SpeechQualityScoreValue = 0.0f,
         HasSpeechQualityScore = false,
         MeasuredTimestampTicks = 0
@@ -110,7 +112,9 @@ public sealed class MicQualityAnalyzer
             if (v1 == v2)
                 return copy;
         }
-        return _published;
+        // Never expose an unvalidated multi-field struct. FrameSequence == 0 marks
+        // this known-consistent baseline as temporarily unavailable under read contention.
+        return CreateDefaultState();
     }
 
     /// <summary>

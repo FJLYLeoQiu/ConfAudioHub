@@ -43,6 +43,8 @@ public sealed class DriftCompensatingRingBuffer
     private long _lastWriteTimestampTicks;
     private long _firstWriteSampleCount;
     private long _totalSamplesWritten;
+    // Versioned host-arrival observation; writers update it under _sync.
+    private long _arrivalObservationSeq;
 
     public int SampleRate => _sampleRate;
     public double CurrentResampleRatio { get; private set; } = 1.0;
@@ -96,10 +98,12 @@ public sealed class DriftCompensatingRingBuffer
             _jitterWindowStartTicks = 0;
             Interlocked.Exchange(ref _lastJitterTicks, 0);
             Volatile.Write(ref _jitterEventsInWindow, 0);
+            Interlocked.Increment(ref _arrivalObservationSeq); // odd: observation update in progress
             Interlocked.Exchange(ref _firstWriteTimestampTicks, 0);
             Interlocked.Exchange(ref _lastWriteTimestampTicks, 0);
             Interlocked.Exchange(ref _firstWriteSampleCount, 0);
             Interlocked.Exchange(ref _totalSamplesWritten, 0);
+            Interlocked.Increment(ref _arrivalObservationSeq); // even: observation committed
         }
     }
 
@@ -122,20 +126,58 @@ public sealed class DriftCompensatingRingBuffer
         Interlocked.Exchange(ref _lastJitterTicks, now);
     }
 
+    /// <summary>
+    /// Reads a consistent host-arrival observation. False means a writer/clear overlapped
+    /// every bounded attempt; callers must treat the rate estimate as temporarily unavailable.
+    /// </summary>
+    public bool TryGetArrivalRateSnapshot(out long firstTimestampTicks, out long lastTimestampTicks, out long samplesSinceFirstWrite)
+    {
+        for (int attempt = 0; attempt < 16; attempt++)
+        {
+            long v1 = Volatile.Read(ref _arrivalObservationSeq);
+            if ((v1 & 1) != 0)
+            {
+                Thread.SpinWait(10);
+                continue;
+            }
+
+            long first = Interlocked.Read(ref _firstWriteTimestampTicks);
+            long last = Interlocked.Read(ref _lastWriteTimestampTicks);
+            long firstCount = Interlocked.Read(ref _firstWriteSampleCount);
+            long total = Interlocked.Read(ref _totalSamplesWritten);
+
+            long v2 = Volatile.Read(ref _arrivalObservationSeq);
+            if (v1 == v2)
+            {
+                firstTimestampTicks = first;
+                lastTimestampTicks = last;
+                samplesSinceFirstWrite = Math.Max(0, total - firstCount);
+                return true;
+            }
+        }
+
+        firstTimestampTicks = 0;
+        lastTimestampTicks = 0;
+        samplesSinceFirstWrite = 0;
+        return false;
+    }
+
     public void Write(ReadOnlySpan<float> samples)
     {
         if (samples.Length == 0) return;
 
         long nowTicks = Stopwatch.GetTimestamp();
-        if (Interlocked.CompareExchange(ref _firstWriteTimestampTicks, nowTicks, 0) == 0)
-        {
-            Interlocked.Exchange(ref _firstWriteSampleCount, samples.Length);
-        }
-        Interlocked.Exchange(ref _lastWriteTimestampTicks, nowTicks);
-        Interlocked.Add(ref _totalSamplesWritten, samples.Length);
-
         lock (_sync)
         {
+            // Keep first/last timestamps and sample counters in one versioned observation.
+            // The lock serializes writers; readers use the version to reject mixed generations.
+            Interlocked.Increment(ref _arrivalObservationSeq); // odd
+            if (Interlocked.CompareExchange(ref _firstWriteTimestampTicks, nowTicks, 0) == 0)
+                Interlocked.Exchange(ref _firstWriteSampleCount, samples.Length);
+            Interlocked.Exchange(ref _lastWriteTimestampTicks, nowTicks);
+            Interlocked.Add(ref _totalSamplesWritten, samples.Length);
+            Interlocked.Increment(ref _arrivalObservationSeq); // even
+
             bool overflowed = false;
             for (int i = 0; i < samples.Length; i++)
             {

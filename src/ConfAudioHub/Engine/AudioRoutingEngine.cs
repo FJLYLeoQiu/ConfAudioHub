@@ -624,6 +624,29 @@ public sealed class AudioRoutingEngine : IDisposable
         }
     }
 
+    private static bool TryGetQualityPair(
+        ChannelRuntime channel,
+        out MicQualityMetrics rawQuality,
+        out MicQualityMetrics processedQuality)
+    {
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            var raw = channel.RawQualityAnalyzer.CreateSnapshot(channel.Config.ChannelId, "Raw");
+            var processed = channel.ProcessedQualityAnalyzer.CreateSnapshot(channel.Config.ChannelId, "Processed");
+            if (raw.FrameSequence > 0 && raw.FrameSequence == processed.FrameSequence)
+            {
+                rawQuality = raw;
+                processedQuality = processed;
+                return true;
+            }
+            Thread.SpinWait(20);
+        }
+
+        rawQuality = null!;
+        processedQuality = null!;
+        return false;
+    }
+
     public EngineTelemetry GetTelemetry()
     {
         var chStats = new List<ChannelTelemetry>();
@@ -643,8 +666,9 @@ public sealed class AudioRoutingEngine : IDisposable
                 string state = connected ? "在线" : (ch.IsReconnecting ? "重连中" : "已断开");
 
                 _clockManager.TryGetMetrics(ch.Config.ChannelId, out var clk);
-                var rawQ = ch.RawQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Raw");
-                var procQ = ch.ProcessedQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Processed");
+                if (!TryGetQualityPair(ch, out var rawQ, out var procQ))
+                    continue; // avoid mixing telemetry fields from different 10ms frames
+
                 chStats.Add(new ChannelTelemetry(
                     ch.Config.ChannelId,
                     ch.Config.Label,
@@ -750,9 +774,9 @@ public sealed class AudioRoutingEngine : IDisposable
         var list = new List<ChannelQualitySnapshot>(_channels.Count);
         foreach (var ch in _channels.Values)
         {
-            var raw = ch.RawQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Raw");
-            var proc = ch.ProcessedQualityAnalyzer.CreateSnapshot(ch.Config.ChannelId, "Processed");
-            list.Add(new ChannelQualitySnapshot(ch.Config.ChannelId, raw, proc));
+            // Reuse the same frame-pair validation as the primary telemetry API.
+            if (TryGetQualityPair(ch, out var raw, out var processed))
+                list.Add(new ChannelQualitySnapshot(ch.Config.ChannelId, raw, processed));
         }
         return list;
     }

@@ -1,4 +1,5 @@
 using System.Windows;
+using ConfAudioHub.Engine;
 using ConfAudioHub.Services;
 
 namespace ConfAudioHub;
@@ -24,7 +25,6 @@ public partial class MainWindow : Window
 
     private void OnLanguageChanged()
     {
-        // Refresh all channel rows and device dropdown badges/tags
         foreach (var ch in _allChannels)
         {
             ch.RefreshLocalizedLabels();
@@ -43,9 +43,8 @@ public partial class MainWindow : Window
         UnselectedSectionTitle.Text = LocalizationService.Format(
             "Str_UnselectedSection_Fmt", "其他未选设备（{0} 路）", UnselectedChannels.Count);
 
-        RefreshDeviceOptionStatuses();
-        UpdateBridgeAndSummaryTexts();
-        RunStartupHealthCheck();
+        UpdateDeviceAssignmentStates();
+        RunStartupHealthCheck(showDialog: false);
 
         RoomSpkEnabledToggle.Content = RoomSpkEnabledToggle.IsChecked == true
             ? LocalizationService.Get("Str_RoomPa_On", "已开启")
@@ -68,12 +67,12 @@ public partial class MainWindow : Window
             AutoCalibrateBtn.Content = LocalizationService.Get("Str_Btn_AutoCalibrate", "🎯 一键声学自动校准（测底噪/延时）");
         }
 
-        if (!_engine.IsRecording && !_engine.IsRecordingFlushing)
+        if (!_engine.IsRecording && _engine.RecorderState != RecorderState.Stopping)
         {
             RecordBtn.Content = LocalizationService.Get("Str_Btn_StartRec", "⏺ 开始分轨录制");
         }
 
-        UpdateRunningVisuals();
-        UpdateFooterHint();
+        _perfTickCounter = 20;
+        UpdateRunningVisuals(_engine.IsRunning);
     }
 }

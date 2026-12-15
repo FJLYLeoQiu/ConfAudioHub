@@ -100,30 +100,35 @@
 
                     <!-- 居中：会议软件输入设备名称指引 -->
                     <Border Grid.Column="1" Background="#0D1A2D" BorderBrush="#1E3A5F" BorderThickness="1"
-                            CornerRadius="8" Padding="12,5" Margin="14,0" VerticalAlignment="Center" HorizontalAlignment="Center">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock Text="{DynamicResource Str_MeetingMicPrefix}" FontSize="12" Foreground="#93C5FD" FontWeight="SemiBold" VerticalAlignment="Center" />
-                            <TextBlock x:Name="MeetingMicNameText" Text="{DynamicResource Str_VirtualCableUnconfigured}" FontSize="12.5" FontWeight="Bold"
-                                       Foreground="#4ADE80" MaxWidth="290" TextTrimming="CharacterEllipsis"
+                            CornerRadius="8" Padding="10,5" Margin="10,0" VerticalAlignment="Center" HorizontalAlignment="Stretch">
+                        <Grid VerticalAlignment="Center">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="{DynamicResource Str_MeetingMicPrefix}" FontSize="12" Foreground="#93C5FD" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" x:Name="MeetingMicNameText" Text="{DynamicResource Str_VirtualCableUnconfigured}" FontSize="12" FontWeight="Bold"
+                                       Foreground="#4ADE80" TextTrimming="CharacterEllipsis"
                                        VerticalAlignment="Center" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
-                            <Button Click="CopyMeetingMicName_Click" Padding="8,2" FontSize="11.5" Margin="10,0,0,0">
+                            <Button Grid.Column="2" Click="CopyMeetingMicName_Click" Padding="7,2" FontSize="11.5" Margin="8,0,0,0">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Path Data="M 4,1 L 10,1 L 10,9 L 4,9 Z M 1,4 L 3,4 M 1,4 L 1,12 L 7,12 L 7,10"
                                           Stroke="#CBD5E1" StrokeThickness="1.2" Width="11" Height="13" VerticalAlignment="Center" Margin="0,0,4,0" />
                                     <TextBlock Text="{DynamicResource Str_Btn_Copy}" FontSize="11.5" />
                                 </StackPanel>
                             </Button>
-                        </StackPanel>
+                        </Grid>
                     </Border>
 
                     <!-- 右侧矢量图标按钮栏：语言 + 教程 + 试麦 + 虚拟声卡 + 刷新 + 启动 -->
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button x:Name="LanguageToggleBtn" Content="{DynamicResource Str_Btn_LangToggle}"
                                 Loaded="LanguageToggleBtn_Loaded" Click="ToggleLanguage_Click"
-                                Padding="9,6" Margin="0,0,7,0" FontSize="11.5" FontWeight="SemiBold"
+                                Padding="8,6" Margin="0,0,6,0" FontSize="11.5" FontWeight="SemiBold"
                                 ToolTip="{DynamicResource Str_Tip_LangToggle}" />
 
-                        <Button Click="OpenTutorial_Click" Padding="10,6" Margin="0,0,7,0"
+                        <Button Click="OpenTutorial_Click" Padding="8,6" Margin="0,0,6,0"
                                 ToolTip="{DynamicResource Str_Tip_Guide}">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Path Data="M 1,2 C 1,2 4,1 6,3 C 8,1 11,2 11,2 L 11,11 C 11,11 8,10 6,12 C 4,10 1,11 1,11 Z M 6,3 L 6,12"
@@ -133,7 +138,7 @@
                         </Button>
 
                         <ToggleButton x:Name="PreviewMicToggle" Style="{StaticResource OnAirToggleStyle}"
-                                      Click="PreviewMicToggle_Click" Padding="10,6" Margin="0,0,7,0"
+                                      Click="PreviewMicToggle_Click" Padding="8,6" Margin="0,0,6,0"
                                       ToolTip="{DynamicResource Str_Tip_MicCheck}">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Path Data="M 6,1 A 2,2 0 0 1 8,3 L 8,7 A 2,2 0 0 1 4,7 L 4,3 A 2,2 0 0 1 6,1 Z M 2.5,6.5 A 3.5,3.5 0 0 0 9.5,6.5 M 6,10 L 6,12.5 M 4,12.5 L 8,12.5"
@@ -145,7 +150,7 @@
 
                         <ToggleButton x:Name="BridgeDrawerToggle" Style="{StaticResource IntercomToggleStyle}"
                                       Checked="BridgeDrawerToggle_Changed" Unchecked="BridgeDrawerToggle_Changed"
-                                      Padding="10,6" Margin="0,0,7,0">
+                                      Padding="8,6" Margin="0,0,6,0">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Path Data="M 6,3.5 A 2.5,2.5 0 1 0 6,8.5 A 2.5,2.5 0 1 0 6,3.5 M 6,0.5 L 6,2 M 6,10 L 6,11.5 M 0.5,6 L 2,6 M 10,6 L 11.5,6 M 2,2 L 3.2,3.2 M 8.8,8.8 L 10,10 M 10,2 L 8.8,3.2 M 3.2,8.8 L 2,10"
                                       Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}" StrokeThickness="1.2"
@@ -154,7 +159,7 @@
                             </StackPanel>
                         </ToggleButton>
 
-                        <Button Click="RefreshDevices_Click" Padding="10,6" Margin="0,0,7,0">
+                        <Button Click="RefreshDevices_Click" Padding="8,6" Margin="0,0,6,0">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Path Data="M 10.5,6 A 4.5,4.5 0 1 1 9.2,2.8 M 10.5,1 L 10.5,3.5 L 8,3.5"
                                       Stroke="#CBD5E1" StrokeThickness="1.3" Width="12" Height="12" VerticalAlignment="Center" Margin="0,0,5,0" />
@@ -164,7 +169,7 @@
 
                         <Button x:Name="ToggleEngineBtn" Content="{DynamicResource Str_Btn_StartMix}" Click="ToggleEngine_Click"
                                 Background="{StaticResource AccentBrush}" BorderBrush="{StaticResource AccentBrush}"
-                                Foreground="White" Padding="15,6" FontSize="12" />
+                                Foreground="White" Padding="12,6" FontSize="12" />
                     </StackPanel>
                 </Grid>
             </Border>

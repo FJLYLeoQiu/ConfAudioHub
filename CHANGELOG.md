@@ -1,5 +1,25 @@
 # Changelog — ConfAudioHub 完整版本修订清单
 
+## [v0.7.0-stage3-i18n] - 2026-12-14（全球开源发布包、WPF 中英双语完整国际化与 CI 稳定性修复）
+### 新增与增强
+- **全球开源协作文档包 (`079f03c`)**：
+  - 主 `README.md` 切换为英文优先，原中文文档保留为 `README_CN.md` 并互链。
+  - 新增 `CONTRIBUTING.md`、`COMPATIBILITY.md`、`.github/ISSUE_TEMPLATE/{config,bug_report,feature_request,hardware_compatibility}.yml` 与 `.github/PULL_REQUEST_TEMPLATE.md`。
+  - 创建首批 5 个 `good first issue`（#6–#10），覆盖 Winget/Scoop 打包、WPF 国际化、硬件兼容性矩阵、SmartPickup 边界单测与 VB-Cable 首次引导。
+- **WPF 中英双语运行时国际化（Issue #7，`57b7d0c` ~ `068dd8c` 及边缘入口补全）**：
+  - 新增 `Services/LocalizationService.cs`、`Resources/Strings.en-US.xaml`、`Resources/Strings.zh-CN.xaml`（316 组中英双语键 100% 严格对齐）与 `MainWindow.Localization.cs`。
+  - 支持首次启动按系统区域自动识别（中文系统默认 `zh-CN`，非中文系统默认 `en-US`）、顶栏一键热切换且不中断实时混音引擎，并持久化至 `%AppData%\ConfAudioHub\language.txt`。
+  - 全量本地化主窗口 XAML/代码后置、`ChannelRowViewModel`、`DeviceOptionViewModel`、`StartupHealthChecker`、`TutorialWindow`、系统托盘右键菜单（`SystemTrayService`）、局域网手机遥控页（`LanRemoteControlServer`）、声学校准总结（`AcousticCalibrator`）、全局热键冲突提示（`GlobalHotkeyService`）与未处理异常弹窗（`App.xaml.cs`）。
+  - 保留虚拟声卡识别不变量（`DeviceOptionViewModel.IsVirtualCable`）与通道徽章颜色语义（`ChannelRowViewModel` 内部保留原始 `_rawConnectionState`），不触碰 `Engine/` 与 `Dsp/` 10ms 零 GC 热路径。
+- **英文界面排版修复（`9558e65`、`a1aed06`）**：
+  - 顶栏中央 `Border` 由 `StackPanel` 改为三列 `Grid (Auto / * / Auto)` 并收紧顶栏按钮内边距，彻底解决英文长设备名下 `Copy` 按钮被裁切的问题。
+  - 精简 `Room Presets (Default: Speakerphone)` 与 `Mute Mics` 按钮文案，避免右侧面板溢出。
+
+### 修复与测试
+- **SeqLock 并发遥测单测防抖修复（`a7dab06`）**：修复 `CoreAudioTests.TelemetrySnapshots_ConcurrentSeqLockReadsAreConsistentAndTimestampStable` 在 Windows CI 高竞争下 `CreateSnapshot()` 自旋耗尽返回 `FrameSequence == 0` 导致偶发断言失败的问题。
+- **国际化单元测试（`LocalizationTests.cs`）**：新增 2 项单元测试，总计 34/34 项在 Windows CI 全绿通过。
+- **验证状态说明**：Windows CI 构建、`win-x64` 单文件发布与 34/34 单元测试已通过，且用户已在本地 Windows 桌面确认英文主界面显示正常；多台 Jabra 真实会议室声学环境与长稳验证仍标注「待真实设备验证」。
+
 ## [v0.7.0-stage3] - 2026-12-14（V0.7.x 专项升级 · 阶段三：智能选麦、主持人动态跟踪与无缝跨麦切换）
 ### 新增与增强
 - **智能选麦与主持人动态跟踪核心 (`SmartPickupCoordinator`)**：

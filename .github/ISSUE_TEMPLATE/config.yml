@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Hardware Compatibility Matrix
+    url: https://github.com/FJLYLeoQiu/ConfAudioHub/blob/main/COMPATIBILITY.md
+    about: Check already-listed microphones, headsets, and meeting apps before reporting.
+  - name: Field Testing & Troubleshooting Manual (中文)
+    url: https://github.com/FJLYLeoQiu/ConfAudioHub/blob/main/docs/FIELD_TEST_MANUAL.md
+    about: Common VB-Cable, anti-howling, and multi-device setup pitfalls.

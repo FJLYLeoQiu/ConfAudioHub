@@ -1,0 +1,48 @@
+name: Hardware Compatibility Report
+description: Share real-world test results for your microphones, headsets, or meeting apps
+title: "[Hardware]: "
+labels: ["hardware-compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping build the global [COMPATIBILITY.md](https://github.com/FJLYLeoQiu/ConfAudioHub/blob/main/COMPATIBILITY.md) matrix!
+  - type: input
+    id: device
+    attributes:
+      label: Audio Device Model(s)
+      placeholder: "e.g., 2x Poly Sync 40 + Shure MV7"
+    validations:
+      required: true
+  - type: input
+    id: connection
+    attributes:
+      label: Connection Type / Dongle
+      placeholder: "e.g., USB-C direct, BT600 dongle, 3.5mm analog"
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: Meeting / Recording App(s) Tested
+      placeholder: "e.g., Zoom, Microsoft Teams, Google Meet, OBS"
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Overall Result
+      options:
+        - Verified — Works smoothly
+        - Works with minor caveats
+        - Does not work / major issue
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Test Notes (Audio Quality, AEC, Drift, Multi-Unit Pairing)
+      description: Share room size, session length, preset used, and any tips or caveats for other users.
+      placeholder: "e.g., Tested 90-min Teams call with 2 units on Jabra+PA preset. Zero drift, clean handover..."
+    validations:
+      required: true

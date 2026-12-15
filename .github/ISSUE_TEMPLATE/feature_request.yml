@@ -1,0 +1,25 @@
+name: Feature Request
+description: Suggest a new feature, DSP improvement, or UI enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the conference room or workflow problem you are trying to solve.
+      placeholder: "e.g., In our boardroom with 3 USB mics, we need..."
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: How would you like ConfAudioHub to behave?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Room Setup & Meeting App Context (Optional)
+      placeholder: "e.g., Microsoft Teams Room PC, 3x Poly Sync 40, ceiling speakers"

@@ -43,25 +43,34 @@ public static class StartupHealthChecker
 
         var lines = new List<string>();
         lines.Add(hasPrimary
-            ? "✅ 主虚拟声卡 (VB-Cable) 已就绪：可用于汇总多路 Jabra / 蓝牙麦给腾讯会议。"
-            : "❌ 未检测到主虚拟声卡 (VB-Cable)：请安装 VB-Cable（可通过 winget install VB-Audio.VBCABLE 或官网安装）。");
+            ? LocalizationService.Get("Str_HealthCheck_PrimaryOk", "✅ 主虚拟声卡 (VB-Cable) 已就绪：可用于汇总多路 Jabra / 蓝牙麦给腾讯会议。")
+            : LocalizationService.Get("Str_HealthCheck_PrimaryMissing", "❌ 未检测到主虚拟声卡 (VB-Cable)：请安装 VB-Cable（可通过 winget install VB-Audio.VBCABLE 或官网安装）。"));
 
         lines.Add(hasSecondary
-            ? "✅ 第二路虚拟通道 (VB-Cable A/B) 已就绪：可将腾讯会议线上发言转发给入耳耳机与大厅调音台。"
-            : "⚠️ 未检测到第二路虚拟通道 (CABLE-B)：若需把腾讯会议声音转发给蓝牙耳机或调音台，建议安装 VB-Cable A+B。");
+            ? LocalizationService.Get("Str_HealthCheck_SecondaryOk", "✅ 第二路虚拟通道 (VB-Cable A/B) 已就绪：可将腾讯会议线上发言转发给入耳耳机与大厅调音台。")
+            : LocalizationService.Get("Str_HealthCheck_SecondaryMissing", "⚠️ 未检测到第二路虚拟通道 (CABLE-B)：若需把腾讯会议声音转发给蓝牙耳机或调音台，建议安装 VB-Cable A+B。"));
 
         if (defaultConflict)
         {
-            lines.Add("⚠️ Windows 系统默认通信设备当前指向了虚拟声卡 (CABLE)，可能导致系统提示音或本地播放器无声，建议在系统声音设置中将默认播放设备改回电脑内置喇叭/耳机。");
+            lines.Add(LocalizationService.Get("Str_HealthCheck_DefaultConflict", "⚠️ Windows 系统默认通信设备当前指向了虚拟声卡 (CABLE)，可能导致系统提示音或本地播放器无声，建议在系统声音设置中将默认播放设备改回电脑内置喇叭/耳机。"));
         }
         else
         {
-            lines.Add($"✅ 系统默认设备正常：播放「{defaultRender?.Name ?? "未检测到"}」 / 录音「{defaultCapture?.Name ?? "未检测到"}」。");
+            string notDetected = LocalizationService.Get("Str_HealthCheck_NotDetected", "未检测到");
+            lines.Add(LocalizationService.Format(
+                "Str_HealthCheck_DefaultOkFmt",
+                "✅ 系统默认设备正常：播放「{0}」 / 录音「{1}」。",
+                defaultRender?.Name ?? notDetected,
+                defaultCapture?.Name ?? notDetected));
         }
 
         string badge = !hasPrimary
-            ? "⚠ 缺少虚拟声卡"
-            : (!hasSecondary ? "⚠ 仅单向可用" : (defaultConflict ? "⚠ 默认设备冲突" : "✓ 环境自检正常"));
+            ? LocalizationService.Get("Str_HealthCheck_MissingCable", "⚠ 缺少虚拟声卡")
+            : (!hasSecondary
+                ? LocalizationService.Get("Str_HealthCheck_OneWay", "⚠ 仅单向可用")
+                : (defaultConflict
+                    ? LocalizationService.Get("Str_HealthCheck_Conflict", "⚠ 默认设备冲突")
+                    : LocalizationService.Get("Str_HealthCheck_Ok", "✓ 环境自检正常")));
 
         return new HealthCheckResult(
             hasPrimary,

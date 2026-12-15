@@ -24,14 +24,28 @@ public partial class MainWindow : Window
 
     private void OnLanguageChanged()
     {
+        // Refresh all channel rows and device dropdown badges/tags
+        foreach (var ch in _allChannels)
+        {
+            ch.RefreshLocalizedLabels();
+        }
+        foreach (var opt in RenderDeviceOptions)
+        {
+            opt.RefreshLocalizedLabels();
+        }
+        foreach (var opt in CaptureDeviceOptions)
+        {
+            opt.RefreshLocalizedLabels();
+        }
+
         ActiveSectionTitle.Text = LocalizationService.Format(
             "Str_ActiveSection_Fmt", "已接入虚拟声卡（{0} 路）", ActiveChannels.Count);
         UnselectedSectionTitle.Text = LocalizationService.Format(
             "Str_UnselectedSection_Fmt", "其他未选设备（{0} 路）", UnselectedChannels.Count);
 
-        int pairedHeadsetCount = ActiveChannels.Count(c => !string.IsNullOrWhiteSpace(c.PairedRenderDeviceId));
-        MasterSummaryText.Text = LocalizationService.Format(
-            "Str_MasterSummary_Fmt", "已接入输入：{0} 路 · 已配对耳机：{1} 路", ActiveChannels.Count, pairedHeadsetCount);
+        RefreshDeviceOptionStatuses();
+        UpdateBridgeAndSummaryTexts();
+        RunStartupHealthCheck();
 
         RoomSpkEnabledToggle.Content = RoomSpkEnabledToggle.IsChecked == true
             ? LocalizationService.Get("Str_RoomPa_On", "已开启")
@@ -40,22 +54,26 @@ public partial class MainWindow : Window
         LanRemoteToggle.Content = LanRemoteToggle.IsChecked == true
             ? LocalizationService.Get("Str_Lan_Running", "运行中")
             : LocalizationService.Get("Str_Lan_Start", "开启遥控");
+        if (LanRemoteToggle.IsChecked != true)
+        {
+            LanRemoteUrlText.Text = LocalizationService.Get("Str_Lan_Hint", "未开启 · 开启后手机浏览器可远程静音/私聊");
+        }
 
         PrivateDiscussionBtn.Content = PrivateDiscussionBtn.IsChecked == true
             ? LocalizationService.Get("Str_Btn_PrivateExit", "🔓 结束私聊（恢复上麦）")
             : LocalizationService.Get("Str_Btn_PrivateEnter", "🔒 本地私下讨论 (Ctrl+Alt+P)");
 
-        bool running = _engine.IsRunning;
-        StatusBadgeText.Text = running
-            ? LocalizationService.Get("Str_Status_Running", "● 运行中 · 48kHz")
-            : LocalizationService.Get("Str_Status_Stopped", "● 已停止");
+        if (AutoCalibrateBtn.IsEnabled)
+        {
+            AutoCalibrateBtn.Content = LocalizationService.Get("Str_Btn_AutoCalibrate", "🎯 一键声学自动校准（测底噪/延时）");
+        }
 
-        ToggleEngineBtn.Content = running
-            ? LocalizationService.Get("Str_Btn_StopMix", "停止混音")
-            : LocalizationService.Get("Str_Btn_StartMix", "启动混音");
+        if (!_engine.IsRecording && !_engine.IsRecordingFlushing)
+        {
+            RecordBtn.Content = LocalizationService.Get("Str_Btn_StartRec", "⏺ 开始分轨录制");
+        }
 
-        FooterStatusText.Text = running
-            ? LocalizationService.Format("Str_Footer_RunningFmt", "引擎运行中（48kHz / 10ms）· 已汇总 {0} 路输入 · 支持热插拔自动重连与全局热键。", ActiveChannels.Count)
-            : LocalizationService.Format("Str_Footer_StoppedFmt", "就绪：已接入 {0} 路设备，点击「启动混音」开始，或点「🎙 试麦认领」测试设备。", ActiveChannels.Count);
+        UpdateRunningVisuals();
+        UpdateFooterHint();
     }
 }

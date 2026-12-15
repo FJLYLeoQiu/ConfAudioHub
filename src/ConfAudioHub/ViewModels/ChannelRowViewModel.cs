@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Media;
 using ConfAudioHub.Models;
+using ConfAudioHub.Services;
 
 namespace ConfAudioHub.ViewModels;
 
@@ -27,7 +28,7 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
     private bool _isExpanded;
     private string _label;
     private string? _pairedRenderDeviceId;
-    private string _pairedRenderDeviceName = "未配对耳机听筒";
+    private string _pairedRenderDeviceName = LocalizationService.Get("Str_Chan_Unpaired", "未配对耳机听筒");
     private ChannelDeviceRole _deviceRole = ChannelDeviceRole.Speakerphone;
     private bool _muted;
     private bool _sendToConference = true;
@@ -40,18 +41,20 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
 
     // Live telemetry & health observability
     private float _inputLevelDb = -90.0f;
-    private string _volumeStatusText = "   -- dB 无声";
-    private string _connectionState = "待机";
+    private string _volumeStatusText = LocalizationService.Get("Str_Vol_Silent", "   -- dB 无声");
+    private string _rawConnectionState = "待机";
+    private ChannelTelemetry? _lastTelemetry;
     private bool _hasJitterWarning;
     private bool _isPrimarySpeaker;
-    private string _healthSummaryText = "待机 · 等待启动或试麦";
+    private string _healthSummaryText = LocalizationService.Get("Str_Health_IdleInit", "待机 · 等待启动或试麦");
 
     public string ChannelId { get; }
     public string CaptureDeviceId { get; }
     public string DeviceName { get; }
     public string? HardwareSlot { get; }
     public string? ContainerId { get; }
-    public string CategoryTag { get; }
+    private readonly string _rawDeviceName;
+    public string CategoryTag => DeviceOptionViewModel.DetectCategoryTag(_rawDeviceName);
     public bool IsLikelyVirtualCable { get; }
 
     public event Action<ChannelRowViewModel>? LiveParamChanged;
@@ -65,7 +68,7 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
         HardwareSlot = captureDevice.HardwareSlot;
         ContainerId = captureDevice.ContainerId;
         DeviceName = string.IsNullOrWhiteSpace(captureDevice.HardwareSlot) ? captureDevice.Name : $"{captureDevice.Name} ({captureDevice.HardwareSlot})";
-        CategoryTag = DeviceOptionViewModel.DetectCategoryTag(captureDevice.Name);
+        _rawDeviceName = captureDevice.Name;
         _deviceRole = DetectInitialRole(captureDevice.Name);
         _label = DeviceName;
         IsLikelyVirtualCable =
@@ -111,7 +114,9 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
         set => DeviceRole = value ? ChannelDeviceRole.InEarHeadset : ChannelDeviceRole.Speakerphone;
     }
 
-    public string RoleToggleText => _deviceRole == ChannelDeviceRole.InEarHeadset ? "🎧 入耳耳机" : "🔊 全向麦";
+    public string RoleToggleText => _deviceRole == ChannelDeviceRole.InEarHeadset
+        ? LocalizationService.Get("Str_Role_Headset", "🎧 入耳耳机")
+        : LocalizationService.Get("Str_Role_Speakerphone", "🔊 全向麦");
 
     public bool IsSelectedForVirtualMic
     {
@@ -137,7 +142,9 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
     }
 
     public Visibility DetailsVisibility => _isExpanded ? Visibility.Visible : Visibility.Collapsed;
-    public string ExpandButtonText => _isExpanded ? "收起 ▴" : "设置 ▾";
+    public string ExpandButtonText => _isExpanded
+        ? LocalizationService.Get("Str_Btn_Collapse", "收起 ▴")
+        : LocalizationService.Get("Str_Btn_Settings", "设置 ▾");
 
     public string Label
     {
@@ -178,7 +185,9 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
         }
     }
 
-    public string MuteButtonText => _muted ? "已静音" : "静音";
+    public string MuteButtonText => _muted
+        ? LocalizationService.Get("Str_Btn_Muted", "已静音")
+        : LocalizationService.Get("Str_Btn_Mute", "静音");
 
     public bool SendToConference
     {
@@ -266,20 +275,27 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
         private set => SetField(ref _volumeStatusText, value);
     }
 
-    public string ConnectionState
+    public string ConnectionState => LocalizeConnectionState(_rawConnectionState);
+
+    private void SetRawConnectionState(string rawState)
     {
-        get => _connectionState;
-        private set
-        {
-            if (SetField(ref _connectionState, value))
-            {
-                OnPropertyChanged(nameof(ConnectionBadgeBg));
-                OnPropertyChanged(nameof(ConnectionBadgeFg));
-            }
-        }
+        if (_rawConnectionState == rawState) return;
+        _rawConnectionState = rawState;
+        OnPropertyChanged(nameof(ConnectionState));
+        OnPropertyChanged(nameof(ConnectionBadgeBg));
+        OnPropertyChanged(nameof(ConnectionBadgeFg));
     }
 
-    public Brush ConnectionBadgeBg => _connectionState switch
+    private static string LocalizeConnectionState(string rawState) => rawState switch
+    {
+        "在线" => LocalizationService.Get("Str_Conn_Online", "在线"),
+        "试麦" => LocalizationService.Get("Str_Conn_Preview", "试麦"),
+        "重连中" => LocalizationService.Get("Str_Conn_Reconnecting", "重连中"),
+        "已断开" => LocalizationService.Get("Str_Conn_Offline", "已断开"),
+        _ => LocalizationService.Get("Str_Conn_Idle", "待机")
+    };
+
+    public Brush ConnectionBadgeBg => _rawConnectionState switch
     {
         "在线" or "试麦" => OnlineBg,
         "重连中" => WarnBg,
@@ -287,7 +303,7 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
         _ => IdleBg
     };
 
-    public Brush ConnectionBadgeFg => _connectionState switch
+    public Brush ConnectionBadgeFg => _rawConnectionState switch
     {
         "在线" or "试麦" => OnlineFg,
         "重连中" => WarnFg,
@@ -332,8 +348,9 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
 
     public void UpdateTelemetry(ChannelTelemetry t)
     {
+        _lastTelemetry = t;
         _inputLevelDb = t.InputLevelDb;
-        ConnectionState = t.ConnectionState;
+        SetRawConnectionState(t.ConnectionState);
 
         if (_hasJitterWarning != t.HasJitterWarning)
         {
@@ -343,35 +360,61 @@ public sealed class ChannelRowViewModel : INotifyPropertyChanged
         IsPrimarySpeaker = t.IsPrimarySpeaker;
 
         VolumeStatusText =
-            t.InputLevelDb >= -6.0f ? $"{t.InputLevelDb,5:0.0} dB 过载" :
-            t.InputLevelDb >= -18.0f ? $"{t.InputLevelDb,5:0.0} dB 偏大" :
-            t.InputLevelDb >= -55.0f ? $"{t.InputLevelDb,5:0.0} dB 正常" :
-            "   -- dB 无声";
+            t.InputLevelDb >= -6.0f ? LocalizationService.Format("Str_Vol_ClipFmt", "{0,5:0.0} dB 过载", t.InputLevelDb) :
+            t.InputLevelDb >= -18.0f ? LocalizationService.Format("Str_Vol_HotFmt", "{0,5:0.0} dB 偏大", t.InputLevelDb) :
+            t.InputLevelDb >= -55.0f ? LocalizationService.Format("Str_Vol_OkFmt", "{0,5:0.0} dB 正常", t.InputLevelDb) :
+            LocalizationService.Get("Str_Vol_Silent", "   -- dB 无声");
 
         string srText = t.NativeSampleRate > 0
             ? (t.NativeSampleRate <= 16000 ? $"{t.NativeSampleRate / 1000}kHz HFP" : $"{t.NativeSampleRate / 1000.0:0.#}kHz")
             : "--";
 
         HealthSummaryText = t.ConnectionState == "试麦"
-            ? $"试麦中 · 硬件采样率 {srText}"
-            : $"{srText} · 缓冲 ~{t.EstimatedLatencyMs:0}ms · 声学对齐 {_acousticDelayMs}ms · 欠载/溢出 {t.UnderrunCount}/{t.OverflowCount} · 自动混音 {t.DuganGainDb:0.0}dB";
+            ? LocalizationService.Format("Str_Health_PreviewFmt", "试麦中 · 硬件采样率 {0}", srText)
+            : LocalizationService.Format(
+                "Str_Health_LiveFmt",
+                "{0} · 缓冲 ~{1:0}ms · 声学对齐 {2}ms · 欠载/溢出 {3}/{4} · 自动混音 {5:0.0}dB",
+                srText, t.EstimatedLatencyMs, _acousticDelayMs, t.UnderrunCount, t.OverflowCount, t.DuganGainDb);
 
         NotifyLeds();
     }
 
     public void ResetTelemetry()
     {
+        _lastTelemetry = null;
         _inputLevelDb = -90.0f;
-        ConnectionState = "待机";
+        SetRawConnectionState("待机");
         IsPrimarySpeaker = false;
         if (_hasJitterWarning)
         {
             _hasJitterWarning = false;
             OnPropertyChanged(nameof(JitterVisibility));
         }
-        VolumeStatusText = "   -- dB 无声";
-        HealthSummaryText = "待机 · 可点击顶部「🎙 试麦」测试设备";
+        VolumeStatusText = LocalizationService.Get("Str_Vol_Silent", "   -- dB 无声");
+        HealthSummaryText = LocalizationService.Get("Str_Health_IdleReset", "待机 · 可点击顶部「🎙 试麦」测试设备");
         NotifyLeds();
+    }
+
+    public void RefreshLocalizedLabels()
+    {
+        OnPropertyChanged(nameof(CategoryTag));
+        OnPropertyChanged(nameof(RoleToggleText));
+        OnPropertyChanged(nameof(ExpandButtonText));
+        OnPropertyChanged(nameof(MuteButtonText));
+        OnPropertyChanged(nameof(ConnectionState));
+        if (string.IsNullOrWhiteSpace(_pairedRenderDeviceId))
+        {
+            PairedRenderDeviceName = LocalizationService.Get("Str_Chan_Unpaired", "未配对耳机听筒");
+        }
+        if (_lastTelemetry is not null)
+        {
+            UpdateTelemetry(_lastTelemetry);
+        }
+        else
+        {
+            VolumeStatusText = LocalizationService.Get("Str_Vol_Silent", "   -- dB 无声");
+            HealthSummaryText = LocalizationService.Get("Str_Health_IdleReset", "待机 · 可点击顶部「🎙 试麦」测试设备");
+        }
     }
 
     private void NotifyLeds()

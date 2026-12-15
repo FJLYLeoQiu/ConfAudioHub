@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Media;
 using ConfAudioHub.Models;
+using ConfAudioHub.Services;
 
 namespace ConfAudioHub.ViewModels;
 
@@ -27,7 +28,7 @@ public sealed class DeviceOptionViewModel : INotifyPropertyChanged
     public string RawName { get; }
     public string Flow { get; }
     public bool IsEmptyOption { get; }
-    public string CategoryTag { get; }
+    public bool IsVirtualCable { get; }
     public string? HardwareSlot { get; }
     public string? ContainerId { get; }
 
@@ -41,22 +42,29 @@ public sealed class DeviceOptionViewModel : INotifyPropertyChanged
         IsEmptyOption = isEmptyOption;
         HardwareSlot = dto.HardwareSlot;
         ContainerId = dto.ContainerId;
-        CategoryTag = isEmptyOption ? string.Empty : DetectCategoryTag(dto.Name);
+        IsVirtualCable = !isEmptyOption && IsVirtualCableName(dto.Name);
     }
+
+    public static bool IsVirtualCableName(string? name) =>
+        !string.IsNullOrWhiteSpace(name) &&
+        ContainsAny(name, "CABLE", "Virtual", "VB-Audio", "VoiceMeeter");
+
+    public string CategoryTag => IsEmptyOption ? string.Empty : DetectCategoryTag(RawName);
 
     public static string DetectCategoryTag(string name)
     {
-        if (string.IsNullOrWhiteSpace(name)) return "[音频设备]";
+        if (string.IsNullOrWhiteSpace(name))
+            return LocalizationService.Get("Str_Tag_Audio", "[音频设备]");
 
-        if (ContainsAny(name, "CABLE", "Virtual", "VB-Audio", "VoiceMeeter"))
-            return "[虚拟声卡]";
+        if (IsVirtualCableName(name))
+            return LocalizationService.Get("Str_Tag_Virtual", "[虚拟声卡]");
         if (ContainsAny(name, "Bluetooth", "蓝牙", "Hands-Free", "Headset", "AirPods", "Buds", "TWS", "Earbuds", "FreeBuds"))
-            return "[蓝牙]";
+            return LocalizationService.Get("Str_Tag_Bluetooth", "[蓝牙]");
         if (ContainsAny(name, "Line", "线路"))
-            return "[Line-In]";
+            return LocalizationService.Get("Str_Tag_LineIn", "[Line-In]");
         if (ContainsAny(name, "USB", "Dongle"))
-            return "[USB]";
-        return "[音频设备]";
+            return LocalizationService.Get("Str_Tag_Usb", "[USB]");
+        return LocalizationService.Get("Str_Tag_Audio", "[音频设备]");
     }
 
     private static bool ContainsAny(string source, params string[] keywords) =>
@@ -70,7 +78,11 @@ public sealed class DeviceOptionViewModel : INotifyPropertyChanged
             : $"{RawName} ({HardwareSlot})";
 
     public string StatusBadgeText =>
-        IsEmptyOption ? string.Empty : (_isAssigned ? $"已选·{_assignedTo}" : "未选");
+        IsEmptyOption
+            ? string.Empty
+            : (_isAssigned
+                ? LocalizationService.Format("Str_Badge_AssignedFmt", "已选·{0}", _assignedTo)
+                : LocalizationService.Get("Str_Badge_Idle", "未选"));
 
     public Brush StatusBadgeBg => _isAssigned ? AssignedBadgeBg : UnselectedBadgeBg;
     public Brush StatusBadgeFg => _isAssigned ? AssignedBadgeFg : UnselectedBadgeFg;
@@ -90,6 +102,12 @@ public sealed class DeviceOptionViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(StatusBadgeText));
         OnPropertyChanged(nameof(StatusBadgeBg));
         OnPropertyChanged(nameof(StatusBadgeFg));
+    }
+
+    public void RefreshLocalizedLabels()
+    {
+        OnPropertyChanged(nameof(CategoryTag));
+        OnPropertyChanged(nameof(StatusBadgeText));
     }
 
     public override string ToString() => IsEmptyOption ? RawName : $"{StatusBadgeText} {CategoryTag} {DisplayNameWithSlot}";

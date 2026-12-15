@@ -676,7 +676,7 @@
                                             <Button Grid.Column="4" Content="{DynamicResource Str_Btn_Delete}" Click="DeletePreset_Click" Foreground="#FCA5A5" Padding="7,4" FontSize="11" />
                                         </Grid>
                                         <TextBox x:Name="NewPresetNameBox" Background="#0E1420" Foreground="#FFFFFF" BorderBrush="#26334A"
-                                                 Padding="6,4" FontSize="11" Text="4台Jabra会议室" />
+                                                 Padding="6,4" FontSize="11" Text="" />
                                     </StackPanel>
                                 </Expander>
                             </Border>

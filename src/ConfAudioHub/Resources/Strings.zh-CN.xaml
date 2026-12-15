@@ -297,4 +297,30 @@
     <sys:String x:Key="Str_Calib_FallbackSpk">全向麦扬声器</sys:String>
     <sys:String x:Key="Str_Footer_RecRecoverRepairedFmt">检测到 {0} 份上次异常中断的录音会话，已自动修复 {1} 个未封口 WAV 文件头，可点击录音目录查看。</sys:String>
     <sys:String x:Key="Str_Footer_RecRecoverKeptFmt">检测到 {0} 份上次异常中断的录音会话（已自动保留已写盘的 WAV 分轨，可点击录音目录查看）。</sys:String>
+
+    <!-- 系统托盘、全局热键、声学校准、异常弹窗与预设默认名 -->
+    <sys:String x:Key="Str_Tray_Show">显示 ConfAudioHub 面板</sys:String>
+    <sys:String x:Key="Str_Tray_ToggleEngine">启动 / 停止混音引擎</sys:String>
+    <sys:String x:Key="Str_Tray_ToggleMuteAll">全体静音 / 取消静音 (Ctrl+Alt+M)</sys:String>
+    <sys:String x:Key="Str_Tray_Exit">彻底退出 ConfAudioHub</sys:String>
+    <sys:String x:Key="Str_Tray_StateRunningFmt">运行中 ({0}路)</sys:String>
+    <sys:String x:Key="Str_Tray_StatePrivate">本地私下讨论中</sys:String>
+    <sys:String x:Key="Str_Tray_StateStopped">已停止</sys:String>
+    <sys:String x:Key="Str_Tray_MinimizeTitle">ConfAudioHub 已最小化到托盘</sys:String>
+    <sys:String x:Key="Str_Tray_MinimizeBody">音频引擎仍在后台运行以防误断会议。双击托盘图标恢复面板，右键可彻底退出。</sys:String>
+
+    <sys:String x:Key="Str_Hotkey_MuteAll">Ctrl+Alt+M（全体静音）</sys:String>
+    <sys:String x:Key="Str_Hotkey_Private">Ctrl+Alt+P（私下讨论）</sys:String>
+    <sys:String x:Key="Str_Hotkey_Separator">、</sys:String>
+    <sys:String x:Key="Str_Hotkey_ConflictFmt">全局热键被其他软件占用：{0}（不影响界面按钮点击）</sys:String>
+
+    <sys:String x:Key="Str_Calib_NoMics">未检测到可用麦克风通道，请先接入设备后再校准。</sys:String>
+    <sys:String x:Key="Str_Calib_DonePrefixFmt">校准完成（探测声源：{0}）：已优化 {1} 路噪声门限、AEC 延时对齐与拾音均衡；</sys:String>
+    <sys:String x:Key="Str_Calib_DuckingSuggestFmt">检测到音响声学耦合（{0:0}%），建议开启防回声闪避 {1:0} dB。</sys:String>
+    <sys:String x:Key="Str_Calib_LowCoupling">声学耦合极低，无需强闪避。</sys:String>
+
+    <sys:String x:Key="Str_App_CrashTitle">ConfAudioHub 异常提示</sys:String>
+    <sys:String x:Key="Str_App_CrashMsgFmt">程序遇到未处理异常：&#10;{0}&#10;&#10;详细日志已写入程序目录 crash.log</sys:String>
+
+    <sys:String x:Key="Str_Preset_DefaultName">4台Jabra会议室</sys:String>
 </ResourceDictionary>

@@ -297,4 +297,30 @@
     <sys:String x:Key="Str_Calib_FallbackSpk">Speakerphone</sys:String>
     <sys:String x:Key="Str_Footer_RecRecoverRepairedFmt">Recovered {0} interrupted recording session(s) and repaired {1} WAV header(s). Open Recording Folder to view.</sys:String>
     <sys:String x:Key="Str_Footer_RecRecoverKeptFmt">Detected {0} interrupted recording session(s) (partial WAV tracks preserved in Recording Folder).</sys:String>
+
+    <!-- System Tray, Hotkeys, Acoustic Calibrator, Crash Dialog & Preset Default -->
+    <sys:String x:Key="Str_Tray_Show">Show ConfAudioHub Window</sys:String>
+    <sys:String x:Key="Str_Tray_ToggleEngine">Start / Stop Mixing Engine</sys:String>
+    <sys:String x:Key="Str_Tray_ToggleMuteAll">Mute / Unmute All (Ctrl+Alt+M)</sys:String>
+    <sys:String x:Key="Str_Tray_Exit">Exit ConfAudioHub</sys:String>
+    <sys:String x:Key="Str_Tray_StateRunningFmt">Running ({0} ch)</sys:String>
+    <sys:String x:Key="Str_Tray_StatePrivate">Private Room Talk</sys:String>
+    <sys:String x:Key="Str_Tray_StateStopped">Stopped</sys:String>
+    <sys:String x:Key="Str_Tray_MinimizeTitle">ConfAudioHub Minimized to Tray</sys:String>
+    <sys:String x:Key="Str_Tray_MinimizeBody">Audio engine keeps running in the background so your meeting stays live. Double-click the tray icon to restore, or right-click to exit.</sys:String>
+
+    <sys:String x:Key="Str_Hotkey_MuteAll">Ctrl+Alt+M (Mute All)</sys:String>
+    <sys:String x:Key="Str_Hotkey_Private">Ctrl+Alt+P (Private Talk)</sys:String>
+    <sys:String x:Key="Str_Hotkey_Separator">, </sys:String>
+    <sys:String x:Key="Str_Hotkey_ConflictFmt">Global hotkey already in use by another app: {0} (on-screen buttons still work)</sys:String>
+
+    <sys:String x:Key="Str_Calib_NoMics">No active microphone channels detected. Add at least one microphone before calibrating.</sys:String>
+    <sys:String x:Key="Str_Calib_DonePrefixFmt">Calibration complete (probe: {0}): tuned noise gates, AEC delay alignment, and gain balance across {1} channel(s); </sys:String>
+    <sys:String x:Key="Str_Calib_DuckingSuggestFmt">speaker acoustic coupling detected ({0:0}%), recommended anti-echo ducking: {1:0} dB.</sys:String>
+    <sys:String x:Key="Str_Calib_LowCoupling">acoustic coupling is very low — strong ducking is not needed.</sys:String>
+
+    <sys:String x:Key="Str_App_CrashTitle">ConfAudioHub Error</sys:String>
+    <sys:String x:Key="Str_App_CrashMsgFmt">An unhandled error occurred:&#10;{0}&#10;&#10;Full diagnostics have been saved to crash.log in the application folder.</sys:String>
+
+    <sys:String x:Key="Str_Preset_DefaultName">4-Jabra Conference Room</sys:String>
 </ResourceDictionary>

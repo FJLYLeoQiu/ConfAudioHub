@@ -9,8 +9,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ConfAudioHub</AssemblyName>
     <RootNamespace>ConfAudioHub</RootNamespace>
-    <Version>0.6.0</Version>
-    <Description>ConfAudioHub v0.6.0 — Startup Health Check, Pure-Managed NLMS AEC, Crash-Safe Multitrack WAV + VAD Timeline, Active Speaker Spotlight, Group Mute, LAN Mobile Remote, and Auto Room Acoustic Calibration</Description>
+    <Version>0.7.0-stage3</Version>
+    <Description>ConfAudioHub v0.7.0-stage3 — Smart Mic Selection &amp; Host Dynamic Tracking, Pre/Post-DSP Dual Acoustic Quality Telemetry, SIMD 40ms NLMS AEC, Crash-Safe Multitrack WAV + VAD Timeline, LAN Mobile Remote, and Auto Room Acoustic Calibration</Description>
   </PropertyGroup>
 
   <ItemGroup>

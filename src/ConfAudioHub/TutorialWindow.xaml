@@ -152,7 +152,10 @@
             <TabItem Header="5. 版本修订清单">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel>
-                        <TextBlock Style="{StaticResource SectionTitle}" Text="v0.5.x 生产就绪与声学优化" />
+                        <TextBlock Style="{StaticResource SectionTitle}" Text="v0.7.x 智能拾音与主持人动态跟踪" />
+                        <TextBlock Style="{StaticResource BodyText}" Text="• v0.7.0-stage3：新增智能选麦与主持人动态跟踪引擎（SmartPickupCoordinator），基于 AEC/AGC 前原始物理拾音质量防乒乓切麦、故障 0ms 瞬时容灾与多人双讲 CoSpeaker 保护（默认保留经典 Dugan 回退）；32 项单元测试通过。&#x0a;• v0.7.0-stage2.x：新增 Pre/Post-DSP 双轨声学质量分析、单设备缓冲稳定性与长期到达速率偏差监测、无锁 SeqLock 原子成对快照，并修复启动期初始化空引用闪退。&#x0a;• v0.6.1：录音实时线程零阻塞与崩溃 WAV 头自动修复、现场音响热切换失败保护、SIMD 40ms NLMS AEC、128-bit 遥控鉴权加固。" />
+
+                        <TextBlock Style="{StaticResource SectionTitle}" Text="v0.5.x ~ v0.6.0 生产就绪与声学优化" />
                         <TextBlock Style="{StaticResource BodyText}" Text="• v0.6.0：配置热更新（增删麦/切 DSP 不中断会议）；Dugan 真·零 GC；手机遥控随机 Token 鉴权；录音开录即写清单且每 5 秒原子刷盘时间轴；蓝牙防误报抖动与耳机角色自动识别；新增单元测试与 MIT 协议。&#x0a;• v0.5.6：修复启动期空引用闪退并增加 crash.log 兜底；补充深色 ToolTip 修复悬停白字白底；补全显式 System.IO 引用。&#x0a;• v0.5.5：顶栏瘦身防高 DPI 挤压（环境自检移入底栏）；右侧总控重排，一键场景升级为置顶 2×2 网格并带选中高亮，DSP/录音/预设默认折叠收纳；补齐完整版本修订清单。&#x0a;• v0.5.4：修复切回 Jabra 默认模式残留大厅音响、退出私聊未还原对讲、切场景覆盖校准闪避值，并将防休眠锁移入音频线程 try/finally。&#x0a;• v0.5.3：校准探测音增加 120ms 预热、回退发声跳过入耳耳机、移除反向增益拉伸；新增会议防休眠锁与真机测试手册。&#x0a;• v0.5.2：新增一键声学自动校准（测底噪门限、互相关延时对齐与耦合度）。&#x0a;• v0.5.1：应用代码精简与实时音频热路径零 GC 分配优化。&#x0a;• v0.5.0：新增 NLMS 软件参考回声消除、开机环境自检、5 秒防丢头多轨 WAV + speech_segments.json 时间轴、发言高亮、分组静音与 5188 手机遥控台。" />
 
                         <TextBlock Style="{StaticResource SectionTitle}" Text="v0.4.x 专业工作室桌面版" />
@@ -166,7 +169,7 @@
         </TabControl>
 
         <Grid Grid.Row="1" Margin="0,12,0,0">
-            <TextBlock Text="ConfAudioHub v0.6.0 · 随时可点顶部「教程」重新打开本指南"
+            <TextBlock Text="ConfAudioHub v0.7.0-stage3 · 随时可点顶部「教程」重新打开本指南"
                        FontSize="12" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
             <Button Content="我知道了" Click="Close_Click" HorizontalAlignment="Right"
                     Background="{StaticResource AccentBrush}" BorderBrush="{StaticResource AccentBrush}"

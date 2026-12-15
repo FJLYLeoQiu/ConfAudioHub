@@ -163,9 +163,19 @@ public static class AcousticCalibrator
             float duckDb = maxCoupling >= 0.25f ? -15.0f : (maxCoupling >= 0.12f ? -12.0f : -8.0f);
 
             string summary = channelResults.Count == 0
-                ? "未检测到可用麦克风通道，请先接入设备后再校准。"
-                : $"校准完成（探测声源：{probeTargetName}）：已优化 {channelResults.Count} 路噪声门限、AEC 延时对齐与拾音均衡；" +
-                  (needDucking ? $"检测到音响声学耦合（{(maxCoupling * 100):0}%），建议开启防回声闪避 {duckDb:0} dB。" : "声学耦合极低，无需强闪避。");
+                ? LocalizationService.Get("Str_Calib_NoMics", "未检测到可用麦克风通道，请先接入设备后再校准。")
+                : LocalizationService.Format(
+                      "Str_Calib_DonePrefixFmt",
+                      "校准完成（探测声源：{0}）：已优化 {1} 路噪声门限、AEC 延时对齐与拾音均衡；",
+                      probeTargetName,
+                      channelResults.Count) +
+                  (needDucking
+                      ? LocalizationService.Format(
+                          "Str_Calib_DuckingSuggestFmt",
+                          "检测到音响声学耦合（{0:0}%），建议开启防回声闪避 {1:0} dB。",
+                          maxCoupling * 100,
+                          duckDb)
+                      : LocalizationService.Get("Str_Calib_LowCoupling", "声学耦合极低，无需强闪避。"));
 
             return new RoomCalibrationReport(probeTargetName, needDucking, duckDb, channelResults, summary);
         }

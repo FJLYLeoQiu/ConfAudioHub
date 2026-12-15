@@ -297,7 +297,102 @@ public sealed class LanRemoteControlServer : IDisposable
         return null;
     }
 
-    private static string BuildMobileHtml() => """
+    private static string BuildMobileHtml() => LocalizationService.IsEnglish ? BuildMobileHtmlEn() : BuildMobileHtmlZh();
+
+    private static string BuildMobileHtmlEn() => """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>ConfAudioHub Mobile Remote</title>
+<style>
+  body { margin:0; padding:16px; background:#0C111C; color:#F8FAFC; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+  .card { background:#121826; border:1px solid #26334A; border-radius:12px; padding:14px; margin-bottom:12px; }
+  h1 { font-size:18px; margin:0 0 6px; }
+  .sub { font-size:12px; color:#94A3B8; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:10px; }
+  button { padding:14px 10px; border-radius:10px; border:1px solid #2C3B54; background:#1E273B; color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+  .btn-red { background:#7F1D1D; border-color:#EF4444; }
+  .btn-amber { background:#78350F; border-color:#F59E0B; }
+  .btn-blue { background:#1E3A5F; border-color:#3B82F6; }
+  .ch { display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid #1E293B; font-size:13px; }
+  .ch:last-child { border-bottom:none; }
+  .pill { padding:2px 8px; border-radius:999px; font-size:11px; background:#1E293B; color:#94A3B8; }
+  .live { background:#14532D; color:#86EFAC; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>ConfAudioHub Remote</h1>
+    <div id="hdr" class="sub">Connecting...</div>
+    <div class="grid">
+      <button class="btn-red" onclick="send('mute-all')">Mute All</button>
+      <button class="btn-blue" onclick="send('unmute-all')">Unmute All</button>
+      <button class="btn-amber" onclick="send('toggle-private')">Private Talk</button>
+      <button onclick="send('toggle-record')">Toggle Record</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="sub" style="margin-bottom:6px">Live Channel Status</div>
+    <div id="list"></div>
+  </div>
+<script>
+let token = '';
+if (window.location.hash && window.location.hash.startsWith('#token=')) {
+  token = decodeURIComponent(window.location.hash.slice('#token='.length));
+  try { history.replaceState(null, '', '/'); } catch (e) {}
+}
+if (!token) { token = prompt('Enter the access token shown in ConfAudioHub on your PC:') || ''; }
+function authHeaders(){ return { 'X-Auth-Token': token }; }
+async function send(c){
+  const r = await fetch('/api/cmd/' + encodeURIComponent(c), { method:'POST', headers: authHeaders() });
+  if (r.status === 401 || r.status === 403) { document.getElementById('hdr').textContent = '🔒 Auth failed: please use the latest full link from PC'; return; }
+  if (r.status === 429) { document.getElementById('hdr').textContent = '⏳ Too many requests, please wait'; return; }
+  refresh();
+}
+function renderChannels(channels){
+  const listEl = document.getElementById('list');
+  const nodes = [];
+  if (!Array.isArray(channels) || channels.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'sub';
+    empty.textContent = 'No active channels';
+    nodes.push(empty);
+  } else {
+    for (const c of channels) {
+      const row = document.createElement('div');
+      row.className = 'ch';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = (c.isPrimarySpeaker ? '🗣️ ' : '') + String(c.label ?? '');
+      const statusSpan = document.createElement('span');
+      statusSpan.className = c.voiceActive ? 'pill live' : 'pill';
+      statusSpan.textContent = c.muted ? 'Muted' : (c.voiceActive ? 'Speaking' : String(c.connectionState ?? ''));
+      row.appendChild(nameSpan);
+      row.appendChild(statusSpan);
+      nodes.push(row);
+    }
+  }
+  listEl.replaceChildren(...nodes);
+}
+async function refresh(){
+  try{
+    const r = await fetch('/api/status', { headers: authHeaders() });
+    if (r.status === 401) { document.getElementById('hdr').textContent = '🔒 Unauthorized: please use the tokenized link from PC'; return; }
+    if (r.status === 429) { document.getElementById('hdr').textContent = '⏳ Rate limit reached, try again shortly'; return; }
+    const d = await r.json();
+    const chCount = Array.isArray(d.channels) ? d.channels.length : 0;
+    document.getElementById('hdr').textContent = (d.isRunning ? '🟢 Mixing Live' : '⚪ Stopped') + ' · ' + chCount + ' ch' + (d.isPrivateDiscussion ? ' · 🔒 Private' : '') + (d.isRecording ? ' · ⏺ Recording' : '');
+    renderChannels(d.channels);
+  }catch(e){ document.getElementById('hdr').textContent = 'Disconnected'; }
+}
+refresh(); setInterval(refresh, 800);
+</script>
+</body>
+</html>
+""";
+
+    private static string BuildMobileHtmlZh() => """
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>

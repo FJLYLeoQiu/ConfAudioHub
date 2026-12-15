@@ -72,6 +72,15 @@ public partial class MainWindow : Window
             RecordBtn.Content = LocalizationService.Get("Str_Btn_StartRec", "⏺ 开始分轨录制");
         }
 
+        string presetText = NewPresetNameBox.Text.Trim();
+        if (string.IsNullOrEmpty(presetText) ||
+            presetText == "4台Jabra会议室" ||
+            presetText == "4-Jabra Conference Room")
+        {
+            NewPresetNameBox.Text = LocalizationService.Get("Str_Preset_DefaultName", "4台Jabra会议室");
+        }
+
+        _trayService?.RefreshLocalizedLabels();
         _perfTickCounter = 20;
         UpdateRunningVisuals(_engine.IsRunning);
     }

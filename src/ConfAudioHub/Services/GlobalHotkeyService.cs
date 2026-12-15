@@ -50,10 +50,16 @@ public sealed class GlobalHotkeyService : IDisposable
         PrivateDiscussionRegistered = RegisterHotKey(_hwnd, HotkeyPrivateId, ModControl | ModAlt, VkP);
 
         var failed = new List<string>();
-        if (!MuteAllRegistered) failed.Add("Ctrl+Alt+M（全体静音）");
-        if (!PrivateDiscussionRegistered) failed.Add("Ctrl+Alt+P（私下讨论）");
+        if (!MuteAllRegistered) failed.Add(LocalizationService.Get("Str_Hotkey_MuteAll", "Ctrl+Alt+M（全体静音）"));
+        if (!PrivateDiscussionRegistered) failed.Add(LocalizationService.Get("Str_Hotkey_Private", "Ctrl+Alt+P（私下讨论）"));
         if (failed.Count > 0)
-            ConflictWarning = $"全局热键被其他软件占用：{string.Join("、", failed)}（不影响界面按钮点击）";
+        {
+            string sep = LocalizationService.Get("Str_Hotkey_Separator", "、");
+            ConflictWarning = LocalizationService.Format(
+                "Str_Hotkey_ConflictFmt",
+                "全局热键被其他软件占用：{0}（不影响界面按钮点击）",
+                string.Join(sep, failed));
+        }
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)

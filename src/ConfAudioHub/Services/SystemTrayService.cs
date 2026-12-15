@@ -20,6 +20,12 @@ public sealed class SystemTrayService : IDisposable
     private readonly Drawing.Icon _stoppedIcon;
     private readonly Drawing.Icon _runningIcon;
     private readonly Drawing.Icon _privateIcon;
+    private readonly WinForms.ToolStripItem _showItem;
+    private readonly WinForms.ToolStripItem _toggleEngineItem;
+    private readonly WinForms.ToolStripItem _toggleMuteAllItem;
+    private readonly WinForms.ToolStripItem _exitItem;
+    private TrayVisualState _lastState = TrayVisualState.Stopped;
+    private int _lastActiveInputs;
     private bool _balloonShown;
 
     public SystemTrayService(
@@ -33,16 +39,16 @@ public sealed class SystemTrayService : IDisposable
         _privateIcon = CreateDotIcon(Drawing.Color.FromArgb(245, 158, 11));
 
         var menu = new WinForms.ContextMenuStrip();
-        menu.Items.Add("显示 ConfAudioHub 面板", null, (_, _) => onShowWindow());
-        menu.Items.Add("启动 / 停止混音引擎", null, (_, _) => onToggleEngine());
-        menu.Items.Add("全体静音 / 取消静音 (Ctrl+Alt+M)", null, (_, _) => onToggleMuteAll());
+        _showItem = menu.Items.Add(LocalizationService.Get("Str_Tray_Show", "显示 ConfAudioHub 面板"), null, (_, _) => onShowWindow());
+        _toggleEngineItem = menu.Items.Add(LocalizationService.Get("Str_Tray_ToggleEngine", "启动 / 停止混音引擎"), null, (_, _) => onToggleEngine());
+        _toggleMuteAllItem = menu.Items.Add(LocalizationService.Get("Str_Tray_ToggleMuteAll", "全体静音 / 取消静音 (Ctrl+Alt+M)"), null, (_, _) => onToggleMuteAll());
         menu.Items.Add(new WinForms.ToolStripSeparator());
-        menu.Items.Add("彻底退出 ConfAudioHub", null, (_, _) => onExitApp());
+        _exitItem = menu.Items.Add(LocalizationService.Get("Str_Tray_Exit", "彻底退出 ConfAudioHub"), null, (_, _) => onExitApp());
 
         _notifyIcon = new WinForms.NotifyIcon
         {
             Icon = _stoppedIcon,
-            Text = "ConfAudioHub - 已停止",
+            Text = $"ConfAudioHub - {LocalizationService.Get("Str_Tray_StateStopped", "已停止")}",
             Visible = true,
             ContextMenuStrip = menu
         };
@@ -50,8 +56,20 @@ public sealed class SystemTrayService : IDisposable
         _notifyIcon.DoubleClick += (_, _) => onShowWindow();
     }
 
+    public void RefreshLocalizedLabels()
+    {
+        _showItem.Text = LocalizationService.Get("Str_Tray_Show", "显示 ConfAudioHub 面板");
+        _toggleEngineItem.Text = LocalizationService.Get("Str_Tray_ToggleEngine", "启动 / 停止混音引擎");
+        _toggleMuteAllItem.Text = LocalizationService.Get("Str_Tray_ToggleMuteAll", "全体静音 / 取消静音 (Ctrl+Alt+M)");
+        _exitItem.Text = LocalizationService.Get("Str_Tray_Exit", "彻底退出 ConfAudioHub");
+        UpdateState(_lastState, _lastActiveInputs);
+    }
+
     public void UpdateState(TrayVisualState state, int activeInputs)
     {
+        _lastState = state;
+        _lastActiveInputs = activeInputs;
+
         _notifyIcon.Icon = state switch
         {
             TrayVisualState.Running => _runningIcon,
@@ -61,9 +79,9 @@ public sealed class SystemTrayService : IDisposable
 
         string status = state switch
         {
-            TrayVisualState.Running => $"运行中 ({activeInputs}路)",
-            TrayVisualState.PrivateDiscussion => "本地私下讨论中",
-            _ => "已停止"
+            TrayVisualState.Running => LocalizationService.Format("Str_Tray_StateRunningFmt", "运行中 ({0}路)", activeInputs),
+            TrayVisualState.PrivateDiscussion => LocalizationService.Get("Str_Tray_StatePrivate", "本地私下讨论中"),
+            _ => LocalizationService.Get("Str_Tray_StateStopped", "已停止")
         };
 
         string tip = $"ConfAudioHub - {status}";
@@ -76,8 +94,8 @@ public sealed class SystemTrayService : IDisposable
         _balloonShown = true;
         _notifyIcon.ShowBalloonTip(
             2500,
-            "ConfAudioHub 已最小化到托盘",
-            "音频引擎仍在后台运行以防误断会议。双击托盘图标恢复面板，右键可彻底退出。",
+            LocalizationService.Get("Str_Tray_MinimizeTitle", "ConfAudioHub 已最小化到托盘"),
+            LocalizationService.Get("Str_Tray_MinimizeBody", "音频引擎仍在后台运行以防误断会议。双击托盘图标恢复面板，右键可彻底退出。"),
             WinForms.ToolTipIcon.Info);
     }
 

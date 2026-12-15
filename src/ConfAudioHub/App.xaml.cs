@@ -81,8 +81,11 @@ public partial class App : Application
     {
         LogCrash("UI", e.Exception);
         MessageBox.Show(
-            $"程序遇到未处理异常：\n{e.Exception.Message}\n\n详细日志已写入程序目录 crash.log",
-            "ConfAudioHub 异常提示",
+            LocalizationService.Format(
+                "Str_App_CrashMsgFmt",
+                "程序遇到未处理异常：\n{0}\n\n详细日志已写入程序目录 crash.log",
+                e.Exception.Message),
+            LocalizationService.Get("Str_App_CrashTitle", "ConfAudioHub 异常提示"),
             MessageBoxButton.OK,
             MessageBoxImage.Error);
         e.Handled = true;

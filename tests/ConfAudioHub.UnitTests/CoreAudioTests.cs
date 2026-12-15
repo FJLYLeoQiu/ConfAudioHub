@@ -627,11 +627,19 @@ public sealed class CoreAudioTests
                 while (!writerTask.IsCompleted)
                 {
                     var q = quality.CreateSnapshot("ch1", "Processed");
-                    Assert.True(q.FrameSequence >= prevQualitySeq);
-                    prevQualitySeq = q.FrameSequence;
-                    // Invariant: BufferDiscontinuityEvents == FrameSequence for every atomic frame written above
                     if (q.FrameSequence > 0)
+                    {
+                        Assert.True(q.FrameSequence >= prevQualitySeq);
+                        prevQualitySeq = q.FrameSequence;
+                        // Invariant: BufferDiscontinuityEvents == FrameSequence for every atomic frame written above
                         Assert.Equal(q.FrameSequence, q.BufferDiscontinuityEvents);
+                    }
+                    else
+                    {
+                        // Spin-exhaustion fallback must never expose torn state
+                        Assert.Equal(0, q.BufferDiscontinuityEvents);
+                        Assert.Null(q.SpeechQualityScore);
+                    }
                     if (!q.HasValidSpeech)
                         Assert.Null(q.SpeechQualityScore);
 

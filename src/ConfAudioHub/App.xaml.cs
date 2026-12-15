@@ -2,6 +2,7 @@ using System.IO;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
+using ConfAudioHub.Services;
 
 namespace ConfAudioHub;
 
@@ -58,6 +59,7 @@ public partial class App : Application
         };
         waitThread.Start();
 
+        LocalizationService.Initialize();
         base.OnStartup(e);
     }
 

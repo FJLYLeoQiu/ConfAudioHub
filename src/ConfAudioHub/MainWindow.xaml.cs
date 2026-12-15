@@ -94,22 +94,22 @@ public partial class MainWindow : Window
 
         _engine.DevicesChanged += () => Dispatcher.BeginInvoke(() =>
         {
-            FooterStatusText.Text = "检测到系统音频设备变更：正在自动保活重连已接入通道（未接入设备可点「刷新」更新列表）。";
+            FooterStatusText.Text = LocalizationService.Get("Str_Footer_DeviceChanged", "检测到系统音频设备变更：正在自动保活重连已接入通道（未接入设备可点「刷新」更新列表）。");
         });
 
         _engine.RecordingFaulted += err => Dispatcher.BeginInvoke(() =>
         {
             RecordBtn.IsEnabled = true;
-            RecordBtn.Content = "⏺ 开始分轨录制";
+            RecordBtn.Content = LocalizationService.Get("Str_Btn_StartRec", "⏺ 开始分轨录制");
             RecordBtn.Background = RecordIdleBg;
-            RecordingStatusText.Text = "⚠ 录制已异常中止（通话不受影响）";
+            RecordingStatusText.Text = LocalizationService.Get("Str_Rec_Faulted", "⚠ 录制已异常中止（通话不受影响）");
             FooterStatusText.Text = err;
-            MessageBox.Show(err, "多轨录音磁盘告警", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(err, LocalizationService.Get("Str_Dlg_RecDiskWarn", "多轨录音磁盘告警"), MessageBoxButton.OK, MessageBoxImage.Warning);
         });
 
         _engine.RecordingWarning += warn => Dispatcher.BeginInvoke(() =>
         {
-            FooterStatusText.Text = $"⚠ 录音提示：{warn}";
+            FooterStatusText.Text = LocalizationService.Format("Str_Footer_RecWarnFmt", "⚠ 录音提示：{0}", warn);
         });
 
         LoadSavedConfig();
@@ -152,8 +152,8 @@ public partial class MainWindow : Window
             foreach (var dir in incompleteRecs)
                 repairedFiles += MultitrackRecorder.RepairIncompleteSession(dir);
             FooterStatusText.Text = repairedFiles > 0
-                ? $"检测到 {incompleteRecs.Count} 份上次异常中断的录音会话，已自动修复 {repairedFiles} 个未封口 WAV 文件头，可点击录音目录查看。"
-                : $"检测到 {incompleteRecs.Count} 份上次异常中断的录音会话（已自动保留已写盘的 WAV 分轨，可点击录音目录查看）。";
+                ? LocalizationService.Format("Str_Footer_RecRecoverRepairedFmt", "检测到 {0} 份上次异常中断的录音会话，已自动修复 {1} 个未封口 WAV 文件头，可点击录音目录查看。", incompleteRecs.Count, repairedFiles)
+                : LocalizationService.Format("Str_Footer_RecRecoverKeptFmt", "检测到 {0} 份上次异常中断的录音会话（已自动保留已写盘的 WAV 分轨，可点击录音目录查看）。", incompleteRecs.Count);
         }
         if (!string.IsNullOrWhiteSpace(_hotkeyService.ConflictWarning))
             FooterStatusText.Text = _hotkeyService.ConflictWarning;
@@ -193,7 +193,7 @@ public partial class MainWindow : Window
         bool allMuted = ActiveChannels.All(c => c.Muted);
         foreach (var ch in ActiveChannels)
             ch.Muted = !allMuted;
-        FooterStatusText.Text = allMuted ? "热键触发：已取消全体静音。" : "热键触发：已全体静音。";
+        FooterStatusText.Text = allMuted ? LocalizationService.Get("Str_Footer_HotkeyUnmuted", "热键触发：已取消全体静音。") : LocalizationService.Get("Str_Footer_HotkeyMuted", "热键触发：已全体静音。");
     }
 
     private void LoadSavedConfig()
@@ -243,12 +243,12 @@ public partial class MainWindow : Window
             var renders = devices.Where(d => d.Flow == "Render").ToList();
 
             RenderDeviceOptions.Clear();
-            RenderDeviceOptions.Add(new DeviceOptionViewModel(new AudioDeviceDto(string.Empty, "-- 未选择输出设备 --", "Render", false), true));
+            RenderDeviceOptions.Add(new DeviceOptionViewModel(new AudioDeviceDto(string.Empty, LocalizationService.Get("Str_Opt_NoOutput", "-- 未选择输出设备 --"), "Render", false), true));
             foreach (var r in renders)
                 RenderDeviceOptions.Add(new DeviceOptionViewModel(r));
 
             CaptureDeviceOptions.Clear();
-            CaptureDeviceOptions.Add(new DeviceOptionViewModel(new AudioDeviceDto(string.Empty, "-- 未选择采集设备 --", "Capture", false), true));
+            CaptureDeviceOptions.Add(new DeviceOptionViewModel(new AudioDeviceDto(string.Empty, LocalizationService.Get("Str_Opt_NoInput", "-- 未选择采集设备 --"), "Capture", false), true));
             foreach (var c in captures)
                 CaptureDeviceOptions.Add(new DeviceOptionViewModel(c));
 
@@ -269,7 +269,7 @@ public partial class MainWindow : Window
             SoftwareAecCheckBox.IsChecked = _savedConfig.EnableSoftwareAec;
             RemoteDuckingCheckBox.IsChecked = _savedConfig.EnableRemoteDucking;
             RoomSpkEnabledToggle.IsChecked = _savedConfig.RoomSpeakerEnabled;
-            RoomSpkEnabledToggle.Content = _savedConfig.RoomSpeakerEnabled ? "已开启" : "已静音";
+            RoomSpkEnabledToggle.Content = _savedConfig.RoomSpeakerEnabled ? LocalizationService.Get("Str_RoomPa_On", "已开启") : LocalizationService.Get("Str_RoomPa_Off", "已静音");
             RoomSpkGainSlider.Value = _savedConfig.RoomSpeakerGainDb;
             RoomSpkGainText.Text = $"{_savedConfig.RoomSpeakerGainDb:+0;-0;0} dB";
 
@@ -341,7 +341,7 @@ public partial class MainWindow : Window
             {
                 var placeholderDto = new AudioDeviceDto(
                     offline.CaptureDeviceId,
-                    string.IsNullOrWhiteSpace(offline.Label) ? "离线设备" : offline.Label,
+                    string.IsNullOrWhiteSpace(offline.Label) ? LocalizationService.Get("Str_Chan_OfflineFallback", "离线设备") : offline.Label,
                     "Capture",
                     false,
                     offline.HardwareSlot,
@@ -376,8 +376,8 @@ public partial class MainWindow : Window
                 UnselectedChannels.Add(ch);
         }
 
-        ActiveSectionTitle.Text = $"已接入虚拟声卡（{ActiveChannels.Count} 路）";
-        UnselectedSectionTitle.Text = $"其他未选设备（{UnselectedChannels.Count} 路）";
+        ActiveSectionTitle.Text = LocalizationService.Format("Str_ActiveSection_Fmt", "已接入虚拟声卡（{0} 路）", ActiveChannels.Count);
+        UnselectedSectionTitle.Text = LocalizationService.Format("Str_UnselectedSection_Fmt", "其他未选设备（{0} 路）", UnselectedChannels.Count);
         EmptyActiveHint.Visibility = ActiveChannels.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         if (ActiveChannels.Count == 0)
@@ -402,14 +402,14 @@ public partial class MainWindow : Window
             list.Add(owner);
         }
 
-        AddRenderOwner(virtualMicId, "虚拟麦克风");
-        AddRenderOwner(roomSpkId, "公共音箱");
+        AddRenderOwner(virtualMicId, LocalizationService.Get("Str_Owner_VirtualMic", "虚拟麦克风"));
+        AddRenderOwner(roomSpkId, LocalizationService.Get("Str_Owner_RoomPa", "公共音箱"));
 
         foreach (var row in _allChannels)
         {
             if (!string.IsNullOrWhiteSpace(row.PairedRenderDeviceId))
             {
-                string shortLabel = string.IsNullOrWhiteSpace(row.Label) ? "参会者" : row.Label;
+                string shortLabel = string.IsNullOrWhiteSpace(row.Label) ? LocalizationService.Get("Str_Owner_Participant", "参会者") : row.Label;
                 if (shortLabel.Length > 10) shortLabel = shortLabel[..10] + "…";
                 AddRenderOwner(row.PairedRenderDeviceId, shortLabel);
             }
@@ -438,11 +438,11 @@ public partial class MainWindow : Window
             list.Add(owner);
         }
 
-        AddCaptureOwner(virtualSpkId, "虚拟扬声器");
+        AddCaptureOwner(virtualSpkId, LocalizationService.Get("Str_Owner_VirtualSpk", "虚拟扬声器"));
         foreach (var row in _allChannels)
         {
             if (row.IsSelectedForVirtualMic)
-                AddCaptureOwner(row.CaptureDeviceId, "已接入混音");
+                AddCaptureOwner(row.CaptureDeviceId, LocalizationService.Get("Str_Owner_InMix", "已接入混音"));
         }
 
         foreach (var opt in CaptureDeviceOptions)
@@ -458,16 +458,16 @@ public partial class MainWindow : Window
         {
             if (!string.IsNullOrWhiteSpace(row.PairedRenderDeviceId) &&
                 renderNameById.TryGetValue(row.PairedRenderDeviceId, out var outName))
-                row.PairedRenderDeviceName = $"听筒：{outName}";
+                row.PairedRenderDeviceName = LocalizationService.Format("Str_Chan_PairedFmt", "听筒：{0}", outName);
             else
-                row.PairedRenderDeviceName = "未配对耳机听筒";
+                row.PairedRenderDeviceName = LocalizationService.Get("Str_Chan_Unpaired", "未配对耳机听筒");
         }
 
         var selectedMicRender = RenderDeviceOptions.FirstOrDefault(o => !o.IsEmptyOption && o.Id == virtualMicId);
         _resolvedMeetingMicName = ResolvePairedMeetingInputName(selectedMicRender?.RawName);
 
         MeetingMicNameText.Text = string.IsNullOrWhiteSpace(_resolvedMeetingMicName)
-            ? "点击右侧「⚙ 虚拟声卡」选择通道"
+            ? LocalizationService.Get("Str_Bridge_SelectVirtualMic", "点击右侧「⚙ 虚拟声卡」选择通道")
             : _resolvedMeetingMicName;
 
         var selectedSpkCapture = CaptureDeviceOptions.FirstOrDefault(o => !o.IsEmptyOption && o.Id == virtualSpkId);
@@ -475,14 +475,14 @@ public partial class MainWindow : Window
         int pairedHeadsetCount = ActiveChannels.Count(r => !string.IsNullOrWhiteSpace(r.PairedRenderDeviceId));
 
         MeetingSpkHintText.Text = string.IsNullOrWhiteSpace(meetingSpkName)
-            ? "视频会议「扬声器」：未配置远端回传通道（如需耳机听会议声，请选择 CABLE-B Output）"
-            : $"视频会议「扬声器 / 输出设备」请选择：{meetingSpkName}";
+            ? LocalizationService.Get("Str_Bridge_MeetingSpkUnsetLong", "视频会议「扬声器」：未配置远端回传通道（如需耳机听会议声，请选择 CABLE-B Output）")
+            : LocalizationService.Format("Str_Bridge_MeetingSpkFmt", "视频会议「扬声器 / 输出设备」请选择：{0}", meetingSpkName);
 
         var selectedRoomRender = RenderDeviceOptions.FirstOrDefault(o => !o.IsEmptyOption && o.Id == roomSpkId);
         RoomSpkNameText.Text = selectedRoomRender is not null
             ? $"{selectedRoomRender.CategoryTag} {selectedRoomRender.DisplayNameWithSlot}"
-            : "未选择（在「⚙ 虚拟声卡」中指定耳机口/调音台）";
-        MasterSummaryText.Text = $"已接入输入：{ActiveChannels.Count} 路 · 已配对耳机：{pairedHeadsetCount} 路";
+            : LocalizationService.Get("Str_RoomPa_UnselectedLong", "未选择（在「⚙ 虚拟声卡」中指定耳机口/调音台）");
+        MasterSummaryText.Text = LocalizationService.Format("Str_MasterSummary_Fmt", "已接入输入：{0} 路 · 已配对耳机：{1} 路", ActiveChannels.Count, pairedHeadsetCount);
     }
 
     private string ResolvePairedMeetingInputName(string? renderRawName)
@@ -497,7 +497,7 @@ public partial class MainWindow : Window
         if (exactMatch is not null) return exactMatch.RawName;
 
         var fuzzyMatch = CaptureDeviceOptions.FirstOrDefault(c =>
-            !c.IsEmptyOption && c.RawName.Contains("Output", StringComparison.OrdinalIgnoreCase) && c.CategoryTag == "[虚拟声卡]");
+            !c.IsEmptyOption && c.RawName.Contains("Output", StringComparison.OrdinalIgnoreCase) && c.IsVirtualCable);
         return fuzzyMatch?.RawName ?? expected;
     }
 
@@ -554,7 +554,7 @@ public partial class MainWindow : Window
         }
 
         RoomSpkEnabledToggle.IsChecked = roomSpkOn;
-        RoomSpkEnabledToggle.Content = roomSpkOn ? "已开启" : "已静音";
+        RoomSpkEnabledToggle.Content = roomSpkOn ? LocalizationService.Get("Str_RoomPa_On", "已开启") : LocalizationService.Get("Str_RoomPa_Off", "已静音");
         _engine.SetRoomSpeakerLive(roomSpkOn, (float)RoomSpkGainSlider.Value);
 
         RemoteDuckingCheckBox.IsChecked = duckingOn;
@@ -579,21 +579,21 @@ public partial class MainWindow : Window
     {
         HighlightActiveSceneButton(SceneJabraBtn);
         ApplySceneRouting(ChannelDeviceRole.Speakerphone, roomSpkOn: false, duckingOn: false,
-            "已切换为「Jabra 默认模式」：关闭本地对讲与现场音响防啸叫，开启 Dugan 自动混音。");
+            LocalizationService.Get("Str_Footer_SceneJabra", "已切换为「Jabra 默认模式」：关闭本地对讲与现场音响防啸叫，开启 Dugan 自动混音。"));
     }
 
     private void ApplyJabraPaMode_Click(object sender, RoutedEventArgs e)
     {
         HighlightActiveSceneButton(SceneJabraPaBtn);
         ApplySceneRouting(ChannelDeviceRole.Speakerphone, roomSpkOn: true, duckingOn: true,
-            "已切换为「Jabra 拾音 + 大厅调音台」：Jabra 专职拾音，已自动开启远端外放防回声闪避。");
+            LocalizationService.Get("Str_Footer_SceneJabraPa", "已切换为「Jabra 拾音 + 大厅调音台」：Jabra 专职拾音，已自动开启远端外放防回声闪避。"));
     }
 
     private void ApplyInEarHeadsetMode_Click(object sender, RoutedEventArgs e)
     {
         HighlightActiveSceneButton(SceneHeadsetBtn);
         ApplySceneRouting(ChannelDeviceRole.InEarHeadset, roomSpkOn: false, duckingOn: false,
-            "已切换为「入耳式蓝牙耳机场景」：开启听远端 + N-1 本地对讲（严格排除本人声音防回声）。");
+            LocalizationService.Get("Str_Footer_SceneHeadset", "已切换为「入耳式蓝牙耳机场景」：开启听远端 + N-1 本地对讲（严格排除本人声音防回声）。"));
     }
 
     private void ApplyHybridHallMode_Click(object sender, RoutedEventArgs e)
@@ -602,7 +602,7 @@ public partial class MainWindow : Window
         int spkCount = ActiveChannels.Count(c => c.DeviceRole == ChannelDeviceRole.Speakerphone);
         int hsCount = ActiveChannels.Count(c => c.DeviceRole == ChannelDeviceRole.InEarHeadset);
         ApplySceneRouting(null, roomSpkOn: true, duckingOn: true,
-            $"已切换为「混合大会场」：{spkCount} 路全向麦（纯拾音+防回声）+ 现场音响 + {hsCount} 路入耳耳机（听远端+现场）。");
+            LocalizationService.Format("Str_Footer_SceneHybridFmt", "已切换为「混合大会场」：{0} 路全向麦（纯拾音+防回声）+ 现场音响 + {1} 路入耳耳机（听远端+现场）。", spkCount, hsCount));
     }
 
     private void PreviewMicToggle_Click(object sender, RoutedEventArgs e)
@@ -610,7 +610,7 @@ public partial class MainWindow : Window
         if (_engine.IsRunning)
         {
             PreviewMicToggle.IsChecked = false;
-            FooterStatusText.Text = "混音引擎已在运行中，各通道实时音量灯已开启。";
+            FooterStatusText.Text = LocalizationService.Get("Str_Footer_AlreadyRunning", "混音引擎已在运行中，各通道实时音量灯已开启。");
             return;
         }
 
@@ -623,14 +623,14 @@ public partial class MainWindow : Window
             UnselectedExpander.IsExpanded = true;
             StatusBadge.Background = PreviewBg;
             StatusBadgeText.Foreground = PreviewFg;
-            StatusBadgeText.Text = "试麦认领中";
-            FooterStatusText.Text = "试麦模式已开启：对着任意蓝牙耳机说话，对应设备的 8 段音量灯会立刻跳动！";
+            StatusBadgeText.Text = LocalizationService.Get("Str_Status_Previewing", "试麦认领中");
+            FooterStatusText.Text = LocalizationService.Get("Str_Footer_PreviewOn", "试麦模式已开启：对着任意蓝牙耳机说话，对应设备的 8 段音量灯会立刻跳动！");
         }
         else
         {
             _engine.StopPreviewMeters();
             UpdateRunningVisuals(false);
-            FooterStatusText.Text = "已退出试麦模式。";
+            FooterStatusText.Text = LocalizationService.Get("Str_Footer_PreviewOff", "已退出试麦模式。");
         }
     }
 
@@ -639,12 +639,12 @@ public partial class MainWindow : Window
         if (sender is not Button btn || btn.Tag is not ChannelRowViewModel row) return;
         if (string.IsNullOrWhiteSpace(row.PairedRenderDeviceId))
         {
-            MessageBox.Show("请先为该通道选择配对的耳机听筒设备。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(LocalizationService.Get("Str_Dlg_SelectPairedFirst", "请先为该通道选择配对的耳机听筒设备。"), LocalizationService.Get("Str_Dlg_Notice", "提示"), MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
         btn.IsEnabled = false;
-        FooterStatusText.Text = $"正在向「{row.PairedRenderDeviceName}」播放确认提示音...";
+        FooterStatusText.Text = LocalizationService.Format("Str_Footer_ChimeFmt", "正在向「{0}」播放确认提示音...", row.PairedRenderDeviceName);
         await _engine.PlayTestChimeAsync(row.PairedRenderDeviceId);
         btn.IsEnabled = true;
     }
@@ -653,7 +653,7 @@ public partial class MainWindow : Window
     {
         if (!_engine.IsRunning)
         {
-            MessageBox.Show("请先点击右上角「启动混音」，再开始多轨分角色录制。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(LocalizationService.Get("Str_Dlg_StartMixBeforeRec", "请先点击右上角「启动混音」，再开始多轨分角色录制。"), LocalizationService.Get("Str_Dlg_Notice", "提示"), MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
@@ -663,18 +663,18 @@ public partial class MainWindow : Window
             if (_engine.RecorderState == RecorderState.Stopping)
             {
                 RecordBtn.IsEnabled = false;
-                RecordBtn.Content = "⏳ 收尾落盘中...";
+                RecordBtn.Content = LocalizationService.Get("Str_Btn_FlushingRec", "⏳ 收尾落盘中...");
                 RecordBtn.Background = StoppedBg;
-                RecordingStatusText.Text = "⏳ 后台写盘收尾中，请稍候...";
-                FooterStatusText.Text = "录音正在后台完成最后落盘，收尾完成后将自动保存关闭。";
+                RecordingStatusText.Text = LocalizationService.Get("Str_Rec_FlushingHint", "⏳ 后台写盘收尾中，请稍候...");
+                FooterStatusText.Text = LocalizationService.Get("Str_Footer_RecFlushing", "录音正在后台完成最后落盘，收尾完成后将自动保存关闭。");
             }
             else
             {
                 RecordBtn.IsEnabled = true;
-                RecordBtn.Content = "⏺ 开始分轨录制";
+                RecordBtn.Content = LocalizationService.Get("Str_Btn_StartRec", "⏺ 开始分轨录制");
                 RecordBtn.Background = RecordIdleBg;
-                RecordingStatusText.Text = $"已保存至：{dir}";
-                FooterStatusText.Text = $"多轨分角色录音已保存（每路独立 WAV + session_manifest.json）：{dir}";
+                RecordingStatusText.Text = LocalizationService.Format("Str_Rec_SavedFmt", "已保存至：{0}", dir);
+                FooterStatusText.Text = LocalizationService.Format("Str_Footer_RecSavedFmt", "多轨分角色录音已保存（每路独立 WAV + session_manifest.json）：{0}", dir);
             }
         }
         else
@@ -683,14 +683,14 @@ public partial class MainWindow : Window
             {
                 string dir = _engine.StartRecording();
                 RecordBtn.IsEnabled = true;
-                RecordBtn.Content = "⏹ 停止录制";
+                RecordBtn.Content = LocalizationService.Get("Str_Btn_StopRec", "⏹ 停止录制");
                 RecordBtn.Background = DangerBg;
-                RecordingStatusText.Text = "录制中 00:00:00";
-                FooterStatusText.Text = $"正在多轨分角色录制到：{dir}";
+                RecordingStatusText.Text = LocalizationService.Get("Str_Rec_Starting", "录制中 00:00:00");
+                FooterStatusText.Text = LocalizationService.Format("Str_Footer_RecStartedFmt", "正在多轨分角色录制到：{0}", dir);
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.Message, "无法开始录制", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show(ex.Message, LocalizationService.Get("Str_Dlg_RecStartFailed", "无法开始录制"), MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
     }
@@ -715,7 +715,7 @@ public partial class MainWindow : Window
         RefreshDeviceList();
         if (wasRunning)
             _engine.UpdateConfig(BuildConfigFromUi());
-        FooterStatusText.Text = $"已切换到会议预设：「{entry.Name}」。";
+        FooterStatusText.Text = LocalizationService.Format("Str_Footer_PresetAppliedFmt", "已切换到会议预设：「{0}」。", entry.Name);
     }
 
     private void SavePreset_Click(object sender, RoutedEventArgs e)
@@ -723,14 +723,14 @@ public partial class MainWindow : Window
         string name = NewPresetNameBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(name))
         {
-            MessageBox.Show("请先输入预设名称。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(LocalizationService.Get("Str_Dlg_EnterPresetName", "请先输入预设名称。"), LocalizationService.Get("Str_Dlg_Notice", "提示"), MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
         var cfg = BuildConfigFromUi();
         _presetManager.SavePreset(name, cfg);
         RefreshPresetsList();
         PresetCombo.SelectedValue = name;
-        FooterStatusText.Text = $"已保存会议室预设：「{name}」。";
+        FooterStatusText.Text = LocalizationService.Format("Str_Footer_PresetSavedFmt", "已保存会议室预设：「{0}」。", name);
     }
 
     private void DeletePreset_Click(object sender, RoutedEventArgs e)
@@ -738,7 +738,7 @@ public partial class MainWindow : Window
         if (PresetCombo.SelectedItem is not PresetEntry entry) return;
         _presetManager.DeletePreset(entry.Name);
         RefreshPresetsList();
-        FooterStatusText.Text = $"已删除预设：「{entry.Name}」。";
+        FooterStatusText.Text = LocalizationService.Format("Str_Footer_PresetDeletedFmt", "已删除预设：「{0}」。", entry.Name);
     }
 
     private void BridgeDrawerToggle_Changed(object sender, RoutedEventArgs e)
@@ -762,7 +762,7 @@ public partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(expectedPairedCapture) &&
             string.Equals(expectedPairedCapture, spkOpt.RawName, StringComparison.OrdinalIgnoreCase))
         {
-            reason = $"虚拟麦克风写入（{micOpt.RawName}）与远端会议回传（{spkOpt.RawName}）属于同一根虚拟声卡线，会产生严重回声自激！\n\n请将远端会议回传改选为第二根虚拟线（如 CABLE-B Output）或留空。";
+            reason = LocalizationService.Format("Str_Dlg_LoopbackReasonFmt", "虚拟麦克风写入（{0}）与远端会议回传（{1}）属于同一根虚拟声卡线，会产生严重回声自激！\n\n请将远端会议回传改选为第二根虚拟线（如 CABLE-B Output）或留空。", micOpt.RawName, spkOpt.RawName);
             return true;
         }
         return false;
@@ -771,7 +771,7 @@ public partial class MainWindow : Window
     private void ResetRecordingButtonVisuals(string statusMsg)
     {
         RecordBtn.IsEnabled = true;
-        RecordBtn.Content = "⏺ 开始分轨录制";
+        RecordBtn.Content = LocalizationService.Get("Str_Btn_StartRec", "⏺ 开始分轨录制");
         RecordBtn.Background = RecordIdleBg;
         RecordingStatusText.Text = statusMsg;
     }
@@ -782,17 +782,17 @@ public partial class MainWindow : Window
         UpdateDeviceAssignmentStates();
         if (HasVirtualCableLoopbackConflict(out string loopReason))
         {
-            MessageBox.Show(loopReason, "虚拟声卡回环告警", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(loopReason, LocalizationService.Get("Str_Dlg_LoopbackTitle", "虚拟声卡回环告警"), MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         if (_engine.IsRunning)
         {
             bool isRoomSpeakerOnly = ReferenceEquals(sender, RoomSpkCombo);
             if (!isRoomSpeakerOnly)
             {
-                string recHint = _engine.IsRecording ? "\n当前正在进行的多轨录音也会被停止并保存。" : string.Empty;
+                string recHint = _engine.IsRecording ? LocalizationService.Get("Str_Dlg_BridgeRestartRecHint", "\n当前正在进行的多轨录音也会被停止并保存。") : string.Empty;
                 var res = MessageBox.Show(
-                    $"会议正在运行中，更换虚拟声卡通道需要重启混音引擎，会议音频将短暂中断约 1 秒。{recHint}\n\n是否确认切换？",
-                    "确认切换虚拟声卡", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+                    LocalizationService.Format("Str_Dlg_BridgeRestartBodyFmt", "会议正在运行中，更换虚拟声卡通道需要重启混音引擎，会议音频将短暂中断约 1 秒。{0}\n\n是否确认切换？", recHint),
+                    LocalizationService.Get("Str_Dlg_BridgeRestartTitle", "确认切换虚拟声卡"), MessageBoxButton.OKCancel, MessageBoxImage.Warning);
                 if (res != MessageBoxResult.OK)
                 {
                     _suppressReload = true;
@@ -809,7 +809,7 @@ public partial class MainWindow : Window
                     return;
                 }
                 if (_engine.IsRecording)
-                    ResetRecordingButtonVisuals("已因切换虚拟声卡自动停止并保存");
+                    ResetRecordingButtonVisuals(LocalizationService.Get("Str_Rec_StoppedByBridge", "已因切换虚拟声卡自动停止并保存"));
             }
 
             string? prevRoomId = _savedConfig.RoomSpeakerRenderDeviceId;
@@ -831,15 +831,15 @@ public partial class MainWindow : Window
                     _savedConfig = BuildConfigFromUi();
                     PersistConfig(_savedConfig);
                     FooterStatusText.Text = $"⚠ {swapWarning}";
-                    MessageBox.Show(swapWarning, "现场音响切换失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageBox.Show(swapWarning, LocalizationService.Get("Str_Dlg_PaSwapFailed", "现场音响切换失败"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
                 else if (string.IsNullOrWhiteSpace(RoomSpkCombo.SelectedValue as string))
                 {
-                    FooterStatusText.Text = "已关闭现场音响 / 调音台输出（会议音频未中断）。";
+                    FooterStatusText.Text = LocalizationService.Get("Str_Footer_PaOff", "已关闭现场音响 / 调音台输出（会议音频未中断）。");
                 }
                 else
                 {
-                    FooterStatusText.Text = "现场音响 / 调音台输出已无缝热切换（会议音频未中断）。";
+                    FooterStatusText.Text = LocalizationService.Get("Str_Footer_PaSwapped", "现场音响 / 调音台输出已无缝热切换（会议音频未中断）。");
                 }
             }
         }
@@ -850,11 +850,11 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(_resolvedMeetingMicName))
         {
             BridgeDrawerToggle.IsChecked = true;
-            FooterStatusText.Text = "请先在虚拟声卡设置中选择写入通道（如 CABLE Input）。";
+            FooterStatusText.Text = LocalizationService.Get("Str_Footer_SelectCableFirst", "请先在虚拟声卡设置中选择写入通道（如 CABLE Input）。");
             return;
         }
         Clipboard.SetText(_resolvedMeetingMicName);
-        FooterStatusText.Text = $"已复制会议麦克风名称：{_resolvedMeetingMicName}";
+        FooterStatusText.Text = LocalizationService.Format("Str_Footer_CopiedMicFmt", "已复制会议麦克风名称：{0}", _resolvedMeetingMicName);
     }
 
     private void AddChannel_Click(object sender, RoutedEventArgs e)
@@ -864,8 +864,8 @@ public partial class MainWindow : Window
             if (row.IsLikelyVirtualCable)
             {
                 var confirm = MessageBox.Show(
-                    $"「{row.DeviceName}」是虚拟声卡通道，将其作为麦克风接入混音容易导致回环啸叫！\n\n确定要强行接入吗？",
-                    "防止虚拟声卡回环", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+                    LocalizationService.Format("Str_Dlg_VirtualAddBodyFmt", "「{0}」是虚拟声卡通道，将其作为麦克风接入混音容易导致回环啸叫！\n\n确定要强行接入吗？", row.DeviceName),
+                    LocalizationService.Get("Str_Dlg_VirtualAddTitle", "防止虚拟声卡回环"), MessageBoxButton.OKCancel, MessageBoxImage.Warning);
                 if (confirm != MessageBoxResult.OK) return;
             }
             row.IsSelectedForVirtualMic = true;
@@ -929,7 +929,7 @@ public partial class MainWindow : Window
     private void SaveConfig_Click(object sender, RoutedEventArgs e)
     {
         ApplyAndPersistConfig();
-        FooterStatusText.Text = $"配置已保存（已接入 {ActiveChannels.Count} 路输入至虚拟声卡）。";
+        FooterStatusText.Text = LocalizationService.Format("Str_Footer_ConfigSavedFmt", "配置已保存（已接入 {0} 路输入至虚拟声卡）。", ActiveChannels.Count);
     }
 
     private void ToggleEngine_Click(object sender, RoutedEventArgs e)
@@ -938,7 +938,7 @@ public partial class MainWindow : Window
         {
             _engine.Stop();
             RecordBtn.IsEnabled = true;
-            RecordBtn.Content = "⏺ 开始分轨录制";
+            RecordBtn.Content = LocalizationService.Get("Str_Btn_StartRec", "⏺ 开始分轨录制");
             RecordBtn.Background = RecordIdleBg;
             UpdateRunningVisuals(false);
             return;
@@ -949,21 +949,21 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(cfg.VirtualMicRenderDeviceId))
         {
             BridgeDrawerToggle.IsChecked = true;
-            MessageBox.Show("请先在「⚙ 虚拟声卡」中选择虚拟声卡写入通道（例如 CABLE Input）。", "未选择虚拟声卡", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(LocalizationService.Get("Str_Dlg_NoVirtualMicBody", "请先在「⚙ 虚拟声卡」中选择虚拟声卡写入通道（例如 CABLE Input）。"), LocalizationService.Get("Str_Dlg_NoVirtualMicTitle", "未选择虚拟声卡"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         if (ActiveChannels.Count == 0)
         {
             UnselectedExpander.IsExpanded = true;
-            MessageBox.Show("请先在下方点击「+ 接入」选择至少 1 路蓝牙耳机或 Line-In 输入设备。", "未接入输入通道", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(LocalizationService.Get("Str_Dlg_NoInputBody", "请先在下方点击「+ 接入」选择至少 1 路蓝牙耳机或 Line-In 输入设备。"), LocalizationService.Get("Str_Dlg_NoInputTitle", "未接入输入通道"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         if (HasVirtualCableLoopbackConflict(out string loopReason))
         {
             BridgeDrawerToggle.IsChecked = true;
-            MessageBox.Show(loopReason, "虚拟声卡回环拦截", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(loopReason, LocalizationService.Get("Str_Dlg_LoopbackBlockTitle", "虚拟声卡回环拦截"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -975,19 +975,19 @@ public partial class MainWindow : Window
 
         var startWarnings = new List<string>();
         if (!startReport.VirtualMicReady)
-            startWarnings.Add("• 虚拟声卡写入通道（CABLE Input）打开失败，腾讯会议将听不到声音。");
+            startWarnings.Add(LocalizationService.Get("Str_Dlg_WarnVirtualMic", "• 虚拟声卡写入通道（CABLE Input）打开失败，腾讯会议将听不到声音。"));
         if (startReport.VirtualSpeakerConfigured && !startReport.VirtualSpeakerReady)
-            startWarnings.Add("• 远端会议回传通道（CABLE-B Output）打开失败，听筒将听不到线上发言。");
+            startWarnings.Add(LocalizationService.Get("Str_Dlg_WarnRemoteReturn", "• 远端会议回传通道（CABLE-B Output）打开失败，听筒将听不到线上发言。"));
         if (startReport.RoomSpeakerConfigured && cfg.RoomSpeakerEnabled && !startReport.RoomSpeakerReady)
-            startWarnings.Add("• 现场调音台 / 3.5mm 耳机口打开失败，后台将持续尝试重连。");
+            startWarnings.Add(LocalizationService.Get("Str_Dlg_WarnRoomPa", "• 现场调音台 / 3.5mm 耳机口打开失败，后台将持续尝试重连。"));
         if (startReport.ActiveChannelsReady < startReport.ActiveChannelsRequested)
-            startWarnings.Add($"• 有 {startReport.ActiveChannelsRequested - startReport.ActiveChannelsReady} 路麦克风未就绪，后台每 1.5 秒自动重连。");
+            startWarnings.Add(LocalizationService.Format("Str_Dlg_WarnMicsFmt", "• 有 {0} 路麦克风未就绪，后台每 1.5 秒自动重连。", startReport.ActiveChannelsRequested - startReport.ActiveChannelsReady));
 
         if (startWarnings.Count > 0)
         {
             MessageBox.Show(
-                "混音引擎已启动，但以下端点打开失败（后台会自动重连）：\n\n" + string.Join("\n", startWarnings),
-                "音频端点告警", MessageBoxButton.OK, MessageBoxImage.Warning);
+                LocalizationService.Get("Str_Dlg_EndpointWarnHeader", "混音引擎已启动，但以下端点打开失败（后台会自动重连）：\n\n") + string.Join("\n", startWarnings),
+                LocalizationService.Get("Str_Dlg_EndpointWarnTitle", "音频端点告警"), MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -995,9 +995,9 @@ public partial class MainWindow : Window
     {
         if (_suppressReload) return;
         bool on = RoomSpkEnabledToggle.IsChecked == true;
-        RoomSpkEnabledToggle.Content = on ? "已开启" : "已静音";
+        RoomSpkEnabledToggle.Content = on ? LocalizationService.Get("Str_RoomPa_On", "已开启") : LocalizationService.Get("Str_RoomPa_Off", "已静音");
         _engine.SetRoomSpeakerLive(on, (float)RoomSpkGainSlider.Value);
-        FooterStatusText.Text = on ? "已开启现场调音台 / 耳机口远端声音输出。" : "已静音现场调音台 / 耳机口输出（蓝牙耳机不受影响）。";
+        FooterStatusText.Text = on ? LocalizationService.Get("Str_Footer_PaEnabled", "已开启现场调音台 / 耳机口远端声音输出。") : LocalizationService.Get("Str_Footer_PaMuted", "已静音现场调音台 / 耳机口输出（蓝牙耳机不受影响）。");
     }
 
     private void RoomSpkGainSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -1051,7 +1051,7 @@ public partial class MainWindow : Window
         if (_suppressReload || RemoteDuckingStatusText is null) return;
         bool on = RemoteDuckingCheckBox.IsChecked == true;
         _engine.SetRemoteDuckingLive(on, _savedConfig.RemoteDuckingAttenuationDb);
-        RemoteDuckingStatusText.Text = on ? "闪避状态：待命中（远端发声时自动压低全向麦）" : "闪避状态：未开启（接现场音响时建议开启）";
+        RemoteDuckingStatusText.Text = on ? LocalizationService.Get("Str_Ducking_Standby", "闪避状态：待命中（远端发声时自动压低全向麦）") : LocalizationService.Get("Str_Ducking_Off", "闪避状态：未开启");
     }
 
     private void PrivateDiscussion_Click(object sender, RoutedEventArgs e)
@@ -1060,28 +1060,28 @@ public partial class MainWindow : Window
         _engine.SetPrivateDiscussion(enteringPrivate);
         if (enteringPrivate)
         {
-            PrivateDiscussionBtn.Content = "🔓 结束私聊（恢复上麦）";
+            PrivateDiscussionBtn.Content = LocalizationService.Get("Str_Btn_PrivateExit", "🔓 结束私聊（恢复上麦）");
             _trayService?.UpdateState(TrayVisualState.PrivateDiscussion, ActiveChannels.Count);
-            FooterStatusText.Text = "已进入「本地私下讨论」模式（引擎全局拦截）：远端与分轨录音均已静音，切换场景或新接麦也不会泄密。";
+            FooterStatusText.Text = LocalizationService.Get("Str_Footer_PrivateEnter", "已进入「本地私下讨论」模式（引擎全局拦截）：远端与分轨录音均已静音，切换场景或新接麦也不会泄密。");
         }
         else
         {
-            PrivateDiscussionBtn.Content = "🔒 本地私下讨论 (Ctrl+Alt+P)";
+            PrivateDiscussionBtn.Content = LocalizationService.Get("Str_Btn_PrivateEnter", "🔒 本地私下讨论 (Ctrl+Alt+P)");
             _trayService?.UpdateState(_engine.IsRunning ? TrayVisualState.Running : TrayVisualState.Stopped, ActiveChannels.Count);
-            FooterStatusText.Text = "已结束私聊，恢复会议上麦发言与分轨录音。";
+            FooterStatusText.Text = LocalizationService.Get("Str_Footer_PrivateExit", "已结束私聊，恢复会议上麦发言与分轨录音。");
         }
     }
 
     private void MuteAll_Click(object sender, RoutedEventArgs e)
     {
         foreach (var ch in ActiveChannels) ch.Muted = true;
-        FooterStatusText.Text = "已将所有接入通道一键静音。";
+        FooterStatusText.Text = LocalizationService.Get("Str_Footer_MuteAll", "已将所有接入通道一键静音。");
     }
 
     private void UnmuteAll_Click(object sender, RoutedEventArgs e)
     {
         foreach (var ch in ActiveChannels) ch.Muted = false;
-        FooterStatusText.Text = "已取消所有通道静音。";
+        FooterStatusText.Text = LocalizationService.Get("Str_Footer_UnmuteAll", "已取消所有通道静音。");
     }
 
     private void MuteByRole(ChannelDeviceRole role, string roleName, string keepName)
@@ -1092,14 +1092,14 @@ public partial class MainWindow : Window
             ch.Muted = true;
             cnt++;
         }
-        FooterStatusText.Text = $"已单独静音 {cnt} 路{roleName}（{keepName}保持发言）。";
+        FooterStatusText.Text = LocalizationService.Format("Str_Footer_MuteRoleFmt", "已单独静音 {0} 路{1}（{2}保持发言）。", cnt, roleName, keepName);
     }
 
     private void MuteSpeakerphones_Click(object sender, RoutedEventArgs e) =>
-        MuteByRole(ChannelDeviceRole.Speakerphone, "桌面全向麦", "入耳耳机");
+        MuteByRole(ChannelDeviceRole.Speakerphone, LocalizationService.Get("Str_RoleName_Speakers", "桌面全向麦"), LocalizationService.Get("Str_RoleName_Headsets", "入耳耳机"));
 
     private void MuteHeadsets_Click(object sender, RoutedEventArgs e) =>
-        MuteByRole(ChannelDeviceRole.InEarHeadset, "入耳蓝牙耳机", "桌面全向麦");
+        MuteByRole(ChannelDeviceRole.InEarHeadset, LocalizationService.Get("Str_RoleName_Headsets", "入耳蓝牙耳机"), LocalizationService.Get("Str_RoleName_Speakers", "桌面全向麦"));
 
     private void SoftwareAecCheckBox_Changed(object sender, RoutedEventArgs e)
     {
@@ -1109,30 +1109,27 @@ public partial class MainWindow : Window
             _savedConfig.RemoteDuckingAttenuationDb,
             SoftwareAecCheckBox.IsChecked == true);
         FooterStatusText.Text = SoftwareAecCheckBox.IsChecked == true
-            ? "已开启软件参考回声消除 (NLMS AEC)，双讲插话更清晰。"
-            : "已关闭软件参考回声消除 (NLMS AEC)。";
+            ? LocalizationService.Get("Str_Footer_AecOn", "已开启软件参考回声消除 (NLMS AEC)，双讲插话更清晰。")
+            : LocalizationService.Get("Str_Footer_AecOff", "已关闭软件参考回声消除 (NLMS AEC)。");
     }
 
     private async void AutoCalibrate_Click(object sender, RoutedEventArgs e)
     {
         if (ActiveChannels.Count == 0)
         {
-            MessageBox.Show("请先接入至少 1 路 Jabra 或蓝牙麦克风后再进行声学校准。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(LocalizationService.Get("Str_Dlg_CalibNeedInput", "请先接入至少 1 路 Jabra 或蓝牙麦克风后再进行声学校准。"), LocalizationService.Get("Str_Dlg_Notice", "提示"), MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
         string liveWarning = _engine.IsRunning
-            ? "⚠ 注意：当前会议混音正在运行！执行完整声学校准将暂停会议音频约 3 秒并播放探测音" +
-              (_engine.IsRecording ? "，同时会停止并保存当前多轨录音" : "") + "。\n建议在会前空闲时执行。\n\n"
+            ? LocalizationService.Get("Str_Dlg_CalibRunningWarn", "⚠ 注意：当前会议混音正在运行！执行完整声学校准将暂停会议音频约 3 秒并播放探测音") +
+              (_engine.IsRecording ? LocalizationService.Get("Str_Dlg_CalibRunningRecHint", "，同时会停止并保存当前多轨录音") : "") + LocalizationService.Get("Str_Dlg_CalibRunningEnd", "。\n建议在会前空闲时执行。\n\n")
             : string.Empty;
 
         var confirm = MessageBox.Show(
             liveWarning +
-            "即将开始约 3 秒的声学自动校准：\n\n" +
-            "1. 前 1 秒请保持会议室安静（测环境底噪与最佳噪声门限）。\n" +
-            "2. 随后音响或耳机将播放 0.2 秒探测音，测算声学延时与回声耦合度。\n" +
-            "3. 测算结果将自动更新各通道配置并保存。\n\n是否立即开始？",
-            _engine.IsRunning ? "会议中断确认 — 声学自动校准" : "声学自动校准",
+            LocalizationService.Get("Str_Dlg_CalibBody", "即将开始约 3 秒的声学自动校准：\n\n1. 前 1 秒请保持会议室安静（测环境底噪与最佳噪声门限）。\n2. 随后音响或耳机将播放 0.2 秒探测音，测算声学延时与回声耦合度。\n3. 测算结果将自动更新各通道配置并保存。\n\n是否立即开始？"),
+            _engine.IsRunning ? LocalizationService.Get("Str_Dlg_CalibTitleRunning", "会议中断确认 — 声学自动校准") : LocalizationService.Get("Str_Dlg_CalibTitle", "声学自动校准"),
             MessageBoxButton.OKCancel,
             _engine.IsRunning ? MessageBoxImage.Warning : MessageBoxImage.Question);
 
@@ -1144,7 +1141,7 @@ public partial class MainWindow : Window
             bool wasRecording = _engine.IsRecording;
             _engine.Stop();
             if (wasRecording)
-                ResetRecordingButtonVisuals("已因声学校准自动停止并保存");
+                ResetRecordingButtonVisuals(LocalizationService.Get("Str_Rec_StoppedByCalib", "已因声学校准自动停止并保存"));
         }
         if (_engine.IsPreviewing)
         {
@@ -1153,8 +1150,8 @@ public partial class MainWindow : Window
         }
 
         AutoCalibrateBtn.IsEnabled = false;
-        AutoCalibrateBtn.Content = "⏳ 正在校准（请保持安静）...";
-        FooterStatusText.Text = "声学自动校准中：正在测量环境底噪与声学环路延时...";
+        AutoCalibrateBtn.Content = LocalizationService.Get("Str_Btn_AutoCalibrating", "⏳ 正在校准（请保持安静）...");
+        FooterStatusText.Text = LocalizationService.Get("Str_Footer_Calibrating", "声学自动校准中：正在测量环境底噪与声学环路延时...");
 
         try
         {
@@ -1163,8 +1160,8 @@ public partial class MainWindow : Window
                 c.DeviceRole == ChannelDeviceRole.Speakerphone && !string.IsNullOrWhiteSpace(c.PairedRenderDeviceId));
             string? probeRenderId = !string.IsNullOrWhiteSpace(roomId) ? roomId : fallbackSpeaker?.PairedRenderDeviceId;
             string probeName = !string.IsNullOrWhiteSpace(roomId)
-                ? (RoomSpkNameText.Text ?? "现场调音台/耳机口")
-                : (fallbackSpeaker?.Label ?? "全向麦扬声器");
+                ? (RoomSpkNameText.Text ?? LocalizationService.Get("Str_Calib_FallbackPa", "现场调音台/耳机口"))
+                : (fallbackSpeaker?.Label ?? LocalizationService.Get("Str_Calib_FallbackSpk", "全向麦扬声器"));
 
             var chConfigs = ActiveChannels.Select(c => c.ToConfig()).ToList();
             var report = await AcousticCalibrator.RunAsync(chConfigs, probeRenderId, probeName);
@@ -1197,15 +1194,15 @@ public partial class MainWindow : Window
             }
 
             string detailLines = string.Join("\n", report.Channels.Select(c =>
-                $"• {c.Label}：底噪 {c.NoiseFloorDb:0.0}dB → 门限 {c.SuggestedGateDb:0}dB | 延时 {c.MeasuredDelayMs}ms | 耦合 {(c.EchoCouplingRatio * 100):0}% | 增益微调 {c.SuggestedInputGainDeltaDb:+0;-0;0}dB"));
+                LocalizationService.Format("Str_Dlg_CalibLineFmt", "• {0}：底噪 {1:0.0}dB → 门限 {2:0}dB | 延时 {3}ms | 耦合 {4:0}% | 增益微调 {5:+0;-0;0}dB", c.Label, c.NoiseFloorDb, c.SuggestedGateDb, c.MeasuredDelayMs, c.EchoCouplingRatio * 100, c.SuggestedInputGainDeltaDb)));
 
             FooterStatusText.Text = report.SummaryText;
-            MessageBox.Show($"{report.SummaryText}\n\n{detailLines}", "声学校准完成（配置已自动更新）", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show($"{report.SummaryText}\n\n{detailLines}", LocalizationService.Get("Str_Dlg_CalibDoneTitle", "声学校准完成（配置已自动更新）"), MessageBoxButton.OK, MessageBoxImage.Information);
         }
         finally
         {
             AutoCalibrateBtn.IsEnabled = true;
-            AutoCalibrateBtn.Content = "🎯 一键声学自动校准（测底噪/延时）";
+            AutoCalibrateBtn.Content = LocalizationService.Get("Str_Btn_AutoCalibrate", "🎯 一键声学自动校准（测底噪/延时）");
         }
     }
 
@@ -1221,7 +1218,7 @@ public partial class MainWindow : Window
             : DuckActiveFg;
         if (showDialog)
         {
-            MessageBox.Show(_lastHealthCheck.DetailReport, "ConfAudioHub 环境自检报告", MessageBoxButton.OK,
+            MessageBox.Show(_lastHealthCheck.DetailReport, LocalizationService.Get("Str_HealthCheck_DialogTitle", "ConfAudioHub 环境自检报告"), MessageBoxButton.OK,
                 _lastHealthCheck.HasPrimaryVbCable ? MessageBoxImage.Information : MessageBoxImage.Warning);
         }
     }
@@ -1251,29 +1248,29 @@ public partial class MainWindow : Window
 
             if (_lanRemote.Start(5188))
             {
-                LanRemoteToggle.Content = "运行中";
+                LanRemoteToggle.Content = LocalizationService.Get("Str_Lan_Running", "运行中");
                 if (_lanRemote.IsLocalhostOnly)
                 {
-                    LanRemoteUrlText.Text = $"仅本机可访问（手机访问请用管理员启动）：{_lanRemote.DisplayUrl}";
-                    FooterStatusText.Text = $"遥控台已启动（仅限本机，非管理员权限无法监听局域网）：{_lanRemote.DisplayUrl}";
+                    LanRemoteUrlText.Text = LocalizationService.Format("Str_Lan_LocalOnlyFmt", "仅本机可访问（手机访问请用管理员启动）：{0}", _lanRemote.DisplayUrl);
+                    FooterStatusText.Text = LocalizationService.Format("Str_Footer_LanLocalFmt", "遥控台已启动（仅限本机，非管理员权限无法监听局域网）：{0}", _lanRemote.DisplayUrl);
                 }
                 else
                 {
-                    LanRemoteUrlText.Text = $"可信内网手机打开（128位口令）：{_lanRemote.DisplayUrl}";
-                    FooterStatusText.Text = $"手机遥控台已启动（HTTP 局域网模式，请仅在可信内网使用）：{_lanRemote.DisplayUrl}";
+                    LanRemoteUrlText.Text = LocalizationService.Format("Str_Lan_ReadyFmt", "可信内网手机打开（128位口令）：{0}", _lanRemote.DisplayUrl);
+                    FooterStatusText.Text = LocalizationService.Format("Str_Footer_LanReadyFmt", "手机遥控台已启动（HTTP 局域网模式，请仅在可信内网使用）：{0}", _lanRemote.DisplayUrl);
                 }
             }
             else
             {
                 LanRemoteToggle.IsChecked = false;
-                LanRemoteUrlText.Text = "端口 5188 占用或无权限";
+                LanRemoteUrlText.Text = LocalizationService.Get("Str_Lan_PortBusy", "端口 5188 占用或无权限");
             }
         }
         else
         {
             _lanRemote?.Stop();
-            LanRemoteToggle.Content = "开启遥控";
-            LanRemoteUrlText.Text = "未开启 · 开启后手机浏览器可远程静音/私聊";
+            LanRemoteToggle.Content = LocalizationService.Get("Str_Lan_Start", "开启遥控");
+            LanRemoteUrlText.Text = LocalizationService.Get("Str_Lan_Hint", "未开启 · 开启后手机浏览器可远程静音/私聊");
         }
     }
 
@@ -1306,9 +1303,9 @@ public partial class MainWindow : Window
     {
         StatusBadge.Background = running ? RunningBg : StoppedBg;
         StatusBadgeText.Foreground = running ? RunningFg : StoppedFg;
-        StatusBadgeText.Text = running ? "● 运行中 · 48kHz" : "● 已停止";
+        StatusBadgeText.Text = running ? LocalizationService.Get("Str_Status_Running", "● 运行中 · 48kHz") : LocalizationService.Get("Str_Status_Stopped", "● 已停止");
 
-        ToggleEngineBtn.Content = running ? "停止混音" : "启动混音";
+        ToggleEngineBtn.Content = running ? LocalizationService.Get("Str_Btn_StopMix", "停止混音") : LocalizationService.Get("Str_Btn_StartMix", "启动混音");
         ToggleEngineBtn.Background = running ? DangerBg : AccentBrush;
         ToggleEngineBtn.BorderBrush = running ? DangerBg : AccentBrush;
 
@@ -1323,8 +1320,8 @@ public partial class MainWindow : Window
     private void UpdateFooterHint()
     {
         FooterStatusText.Text = _engine.IsRunning
-            ? $"引擎运行中（48kHz / 10ms）· 已汇总 {ActiveChannels.Count} 路输入 · 支持热插拔自动重连与全局热键。"
-            : $"就绪：已接入 {ActiveChannels.Count} 路设备，点击「启动混音」开始，或点「🎙 试麦认领」测试设备。";
+            ? LocalizationService.Format("Str_Footer_RunningFmt", "引擎运行中（48kHz / 10ms）· 已汇总 {0} 路输入 · 支持热插拔自动重连与全局热键。", ActiveChannels.Count)
+            : LocalizationService.Format("Str_Footer_StoppedFmt", "就绪：已接入 {0} 路设备，点击「启动混音」开始，或点「🎙 试麦认领」测试设备。", ActiveChannels.Count);
     }
 
     private static void UpdateLedStrip(Border[] leds, float db)
@@ -1348,21 +1345,21 @@ public partial class MainWindow : Window
 
         MasterOutDbText.Text = t.ConferenceOutLevelDb > -85f ? $"{t.ConferenceOutLevelDb:0.0} dB" : "-- dB";
         MasterInDbText.Text = t.RemoteInLevelDb > -85f ? $"{t.RemoteInLevelDb:0.0} dB" : "-- dB";
-        DenoiserBackendText.Text = $"降噪引擎：{t.ActiveDenoiserBackend}（放 rnnoise.dll 自动升级 AI）";
+        DenoiserBackendText.Text = LocalizationService.Format("Str_Dsp_DenoiserFmt", "降噪引擎：{0}（放 rnnoise.dll 自动升级 AI）", t.ActiveDenoiserBackend);
         if (RemoteDuckingCheckBox.IsChecked == true)
         {
             bool duckingNow = t.RemoteDuckingGainDb < -1.0f;
             RemoteDuckingBadge.Background = duckingNow ? DuckActiveBg : DuckIdleBg;
             RemoteDuckingStatusText.Foreground = duckingNow ? DuckActiveFg : DuckIdleFg;
             RemoteDuckingStatusText.Text = duckingNow
-                ? $"⚡ 防回声压低中（{t.RemoteDuckingGainDb:0.0} dB）"
-                : "闪避状态：待命中（远端发声自动压低全向麦）";
+                ? LocalizationService.Format("Str_Ducking_ActiveFmt", "⚡ 防回声压低中（{0:0.0} dB）", t.RemoteDuckingGainDb)
+                : LocalizationService.Get("Str_Ducking_Standby", "闪避状态：待命中（远端发声自动压低全向麦）");
         }
         else
         {
             RemoteDuckingBadge.Background = DuckIdleBg;
             RemoteDuckingStatusText.Foreground = DuckIdleFg;
-            RemoteDuckingStatusText.Text = "闪避状态：未开启";
+            RemoteDuckingStatusText.Text = LocalizationService.Get("Str_Ducking_Off", "闪避状态：未开启");
         }
 
         // Update bottom performance bar once per second (20 * 50ms)
@@ -1384,11 +1381,11 @@ public partial class MainWindow : Window
                 double memMb = _currentProcess.WorkingSet64 / (1024.0 * 1024.0);
                 string modeTxt = !string.IsNullOrWhiteSpace(t.BridgeHealthWarning)
                     ? $"⚠ {t.BridgeHealthWarning}"
-                    : (t.IsRunning ? (t.IsPrivateDiscussion ? "🔒 私聊中" : "运行正常") : (t.IsPreviewing ? "试麦中" : "待机"));
+                    : (t.IsRunning ? (t.IsPrivateDiscussion ? LocalizationService.Get("Str_Mode_Private", "🔒 私聊中") : LocalizationService.Get("Str_Mode_Running", "运行正常")) : (t.IsPreviewing ? LocalizationService.Get("Str_Mode_Preview", "试麦中") : LocalizationService.Get("Str_Mode_Idle", "待机")));
                 FooterStateDot.Fill = !string.IsNullOrWhiteSpace(t.BridgeHealthWarning)
                     ? LedRed
                     : (t.IsRunning ? (t.IsPrivateDiscussion ? LedAmber : LedGreen) : (t.IsPreviewing ? PreviewFg : PerfDotIdle));
-                FooterPerfText.Text = $"{modeTxt}  |  {ActiveChannels.Count} 路接入  |  48kHz / 10ms  |  CPU {cpuPct:0.0}%  |  内存 {memMb:0.0} MB";
+                FooterPerfText.Text = LocalizationService.Format("Str_Footer_PerfFmt", "{0}  |  {1} 路接入  |  48kHz / 10ms  |  CPU {2:0.0}%  |  内存 {3:0.0} MB", modeTxt, ActiveChannels.Count, cpuPct, memMb);
             }
             catch { }
         }
@@ -1396,27 +1393,27 @@ public partial class MainWindow : Window
         if (t.RecorderState == "Stopping")
         {
             RecordBtn.IsEnabled = false;
-            RecordBtn.Content = "⏳ 收尾落盘中...";
+            RecordBtn.Content = LocalizationService.Get("Str_Btn_FlushingRec", "⏳ 收尾落盘中...");
             RecordingStatusText.Text = t.RecordingQueueDepth > 0
-                ? $"⏳ 后台写盘收尾中（剩余队列 {t.RecordingQueueDepth}）..."
-                : "⏳ 后台写盘收尾中...";
+                ? LocalizationService.Format("Str_Rec_FlushingQueueFmt", "⏳ 后台写盘收尾中（剩余队列 {0}）...", t.RecordingQueueDepth)
+                : LocalizationService.Get("Str_Rec_FlushingHint", "⏳ 后台写盘收尾中...");
         }
         else if (t.IsRecording)
         {
             if (!RecordBtn.IsEnabled)
                 RecordBtn.IsEnabled = true;
             if (t.RecordingDroppedFrames > 0 || t.RecordingQueueDepth > 256)
-                RecordingStatusText.Text = $"⏺ 录制中 {t.RecordingDurationText}（队列 {t.RecordingQueueDepth} | 丢帧 {t.RecordingDroppedFrames}）";
+                RecordingStatusText.Text = LocalizationService.Format("Str_Rec_LiveQueueFmt", "⏺ 录制中 {0}（队列 {1} | 丢帧 {2}）", t.RecordingDurationText, t.RecordingQueueDepth, t.RecordingDroppedFrames);
             else
-                RecordingStatusText.Text = $"⏺ 录制中 {t.RecordingDurationText}（独立分轨 WAV）";
+                RecordingStatusText.Text = LocalizationService.Format("Str_Rec_LiveFmt", "⏺ 录制中 {0}（独立分轨 WAV）", t.RecordingDurationText);
         }
         else if (!RecordBtn.IsEnabled)
         {
             RecordBtn.IsEnabled = true;
-            RecordBtn.Content = "⏺ 开始分轨录制";
+            RecordBtn.Content = LocalizationService.Get("Str_Btn_StartRec", "⏺ 开始分轨录制");
             RecordBtn.Background = RecordIdleBg;
             string? savedDir = _engine.LastRecordingDirectory;
-            RecordingStatusText.Text = !string.IsNullOrWhiteSpace(savedDir) ? $"已保存至：{savedDir}" : "未录制";
+            RecordingStatusText.Text = !string.IsNullOrWhiteSpace(savedDir) ? LocalizationService.Format("Str_Rec_SavedFmt", "已保存至：{0}", savedDir) : LocalizationService.Get("Str_Rec_NotRecording", "未录制");
         }
 
         var statsMap = t.Channels.ToDictionary(c => c.ChannelId);

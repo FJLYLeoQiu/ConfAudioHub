@@ -1181,6 +1181,126 @@ public sealed class CoreAudioTests
     }
 
     [Fact]
+    public void SmartPickup_AlternatingChallengersMustEachEarnAFullConfirmationWindow()
+    {
+        var coord = new SmartPickupCoordinator();
+        foreach (string id in new[] { "a", "b", "c" })
+            coord.RegisterChannel(id);
+
+        void Run(int frames, float a, float b, float c, string expectedPrimary)
+        {
+            var inputs = new[]
+            {
+                MakePickupInput("a", "front", true, true, a),
+                MakePickupInput("b", "middle", true, true, b),
+                MakePickupInput("c", "rear", true, true, c)
+            };
+            for (int i = 0; i < frames; i++)
+            {
+                coord.ProcessFrame(inputs, enabled: true);
+                Assert.True(coord.TryGetSnapshot(out var snap));
+                Assert.Equal(expectedPrimary, snap.PrimaryChannelId);
+            }
+        }
+
+        Run(31, 90, 55, 55, "a"); // Initial lock plus the 300 ms hold.
+        Run(11, 55, 90, 55, "a");
+        Run(11, 55, 55, 90, "a");
+        Run(11, 55, 90, 55, "a");
+        Run(1, 55, 90, 55, "b"); // Only B has led for 120 consecutive ms.
+        Run(30, 55, 90, 55, "b");
+        Run(11, 55, 55, 90, "b");
+        Run(1, 55, 55, 90, "c");
+    }
+
+    [Fact]
+    public void SmartPickup_PrimaryFaultPromotesActiveCoSpeakerOnTheSameFrame()
+    {
+        var coord = new SmartPickupCoordinator();
+        coord.RegisterChannel("m1");
+        coord.RegisterChannel("m2");
+        var other = MakePickupInput("m2", "z2", true, true, 79);
+        coord.ProcessFrame(new[] { MakePickupInput("m1", "z1", true, true, 82), other }, enabled: true);
+        Assert.True(coord.TryGetChannelDecision("m2", out var before));
+        Assert.Equal(ChannelSelectionRole.CoSpeaker, before.Role);
+
+        coord.ProcessFrame(new[] { MakePickupInput("m1", "z1", false, false, 0), other }, enabled: true);
+
+        Assert.True(coord.TryGetSnapshot(out var snap));
+        Assert.Equal("m2", snap.PrimaryChannelId);
+        Assert.Equal(HandoverReason.PrimaryFaultFailover, snap.LastHandoverReason);
+        Assert.Equal(0, snap.CoSpeakerCount);
+        Assert.True(coord.TryGetChannelDecision("m1", out var failed));
+        Assert.Equal(ChannelSelectionRole.Inactive, failed.Role);
+        Assert.Equal(0f, failed.TargetGain);
+        Assert.True(coord.TryGetChannelDecision("m2", out var promoted));
+        Assert.Equal(ChannelSelectionRole.Primary, promoted.Role);
+        Assert.Equal(1f, promoted.TargetGain);
+        Assert.True(promoted.SmoothedGain > before.SmoothedGain && promoted.SmoothedGain < 1f);
+    }
+
+    [Fact]
+    public void SmartPickup_SilenceReleasesPrimaryAndDecaysToStandbyFloor()
+    {
+        var coord = new SmartPickupCoordinator();
+        coord.RegisterChannel("m1");
+        coord.RegisterChannel("m2");
+        var quiet = MakePickupInput("m2", "z2", true, false, 0);
+        coord.ProcessFrame(new[] { MakePickupInput("m1", "z1", true, true, 85), quiet }, enabled: true);
+        var silence = new[] { MakePickupInput("m1", "z1", true, false, 0), quiet };
+        for (int i = 0; i < 44; i++)
+            coord.ProcessFrame(silence, enabled: true);
+        Assert.True(coord.TryGetSnapshot(out var held));
+        Assert.Equal("m1", held.PrimaryChannelId);
+
+        coord.ProcessFrame(silence, enabled: true); // 450 ms of silence.
+        Assert.True(coord.TryGetSnapshot(out var released));
+        Assert.Equal(PickupSelectionMode.Idle, released.Mode);
+        Assert.Equal(HandoverReason.PrimarySilentRelease, released.LastHandoverReason);
+        Assert.True(coord.TryGetChannelDecision("m1", out var first));
+        float floor = coord.Options.StandbyFloorGain;
+        Assert.Equal(floor, first.TargetGain);
+        Assert.True(first.SmoothedGain > floor && first.SmoothedGain < 1f);
+
+        float previous = first.SmoothedGain;
+        for (int i = 0; i < 100; i++)
+        {
+            coord.ProcessFrame(silence, enabled: true);
+            Assert.True(coord.TryGetChannelDecision("m1", out var current));
+            Assert.True(float.IsFinite(current.SmoothedGain));
+            Assert.InRange(current.SmoothedGain, floor, previous);
+            previous = current.SmoothedGain;
+        }
+        Assert.Equal(floor, previous, 4);
+    }
+
+    [Theory]
+    [InlineData(300, 290)] // Minimum hold is the last gate.
+    [InlineData(0, 110)]   // Only the 120 ms confirmation window applies.
+    public void SmartPickup_LongSilentGapResetsHandoverTimers(double minHoldMs, double beforeSwitchMs)
+    {
+        var coord = new SmartPickupCoordinator(new SmartPickupOptions { MinHoldMs = minHoldMs });
+        coord.RegisterChannel("m1");
+        coord.RegisterChannel("m2");
+        var first = new[] { MakePickupInput("m1", "z1", true, true, 85), MakePickupInput("m2", "z2", true, true, 55) };
+        var second = new[] { MakePickupInput("m1", "z1", true, true, 55), MakePickupInput("m2", "z2", true, true, 85) };
+        var silence = new[] { MakePickupInput("m1", "z1", true, false, 0), MakePickupInput("m2", "z2", true, false, 0) };
+        coord.ProcessFrame(first, enabled: true);
+        coord.ProcessFrame(second, enabled: true, frameDurationMs: 110);
+        coord.ProcessFrame(silence, enabled: true, frameDurationMs: 60_000);
+        Assert.True(coord.TryGetSnapshot(out var idle));
+        Assert.Equal(PickupSelectionMode.Idle, idle.Mode);
+
+        coord.ProcessFrame(first, enabled: true);
+        coord.ProcessFrame(second, enabled: true, frameDurationMs: beforeSwitchMs);
+        Assert.True(coord.TryGetSnapshot(out var held));
+        Assert.Equal("m1", held.PrimaryChannelId);
+        coord.ProcessFrame(second, enabled: true);
+        Assert.True(coord.TryGetSnapshot(out var switched));
+        Assert.Equal("m2", switched.PrimaryChannelId);
+    }
+
+    [Fact]
     public void SmartPickup_HostRoleBonusPrefersHostDuringEqualSpeechButAllowsWalkHandover()
     {
         var coord = new SmartPickupCoordinator();
